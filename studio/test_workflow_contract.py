@@ -1,5 +1,7 @@
 import unittest
+import threading
 
+from workflow import Workflow
 from workflow_contract import new_contract, migrate, set_artifact, set_stage, validate
 
 
@@ -26,6 +28,16 @@ class WorkflowContractTest(unittest.TestCase):
         state = set_artifact(state, 'animatic', 'approved')
         state = set_stage(state, 'production')
         self.assertEqual(state['contract']['stage'], 'production')
+
+    def test_sound_alignment_does_not_assume_whisper(self):
+        # The workflow action stores the provider selected by the caller; its
+        # generic default must not silently label every alignment as Whisper.
+        flow = object.__new__(Workflow)
+        flow.lock = threading.RLock()
+        flow.read = lambda _pid: migrate({})
+        flow.write = lambda _pid, state: None
+        result = flow.update('unused', 'sound-aligned', {'alignment': 'aligned'})
+        self.assertEqual(result['contract']['artifacts']['soundPackage']['alignment'], 'configured-aligner')
 
     def test_migration_preserves_explicit_stage_after_approval(self):
         state = migrate({

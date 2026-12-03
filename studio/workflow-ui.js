@@ -25,7 +25,13 @@ const visualTabs = [
 ];
 const VISUAL_OPTIONS = {
   style: ['Paper cut theatre','Layered paper collage','Soft watercolor storybook','Bold flat shapes','Hand drawn pencil and ink'],
-  sound: ['Narration leads the mix','Narration with gentle music','Narration with playful effects','Music-led with quiet narration','No music; voice and effects only'],
+  sound: [
+    {value:'Narration leads the mix',image:'assets/visual-sound/narration-leads.webp',title:'visual.sound.voice.title',description:'visual.sound.voice.description'},
+    {value:'Narration with gentle music',image:'assets/visual-sound/gentle-music.webp',title:'visual.sound.gentle.title',description:'visual.sound.gentle.description'},
+    {value:'Narration with playful effects',image:'assets/visual-sound/playful-effects.webp',title:'visual.sound.effects.title',description:'visual.sound.effects.description'},
+    {value:'Music-led with quiet narration',image:'assets/visual-sound/music-leads.webp',title:'visual.sound.music.title',description:'visual.sound.music.description'},
+    {value:'No music; voice and effects only',image:'assets/visual-sound/voice-effects-only.webp',title:'visual.sound.dry.title',description:'visual.sound.dry.description'}
+  ],
   design: [
     {value:'Clear silhouette with warm paper texture',image:'assets/visual-character-design/warm-paper.webp',title:'visual.design.warm.title',description:'visual.design.warm.description'},
     {value:'Rounded friendly shapes',image:'assets/visual-character-design/rounded-friendly.webp',title:'visual.design.round.title',description:'visual.design.round.description'},
@@ -43,10 +49,29 @@ const VISUAL_OPTIONS = {
     {value:'Characters remain in front of set layers',title:'visual.set.occlusion.front.title',description:'visual.set.occlusion.front.description',illustration:'front'},
     {value:'Use explicit crossings only when the shot calls for them',title:'visual.set.occlusion.cross.title',description:'visual.set.occlusion.cross.description',illustration:'cross'}
   ],
-  rule: ['Use only props required by the approved scene','Keep prop position and handedness between adjacent shots','Introduce props only on a narration beat'],
-  framing: ['Wide establishing shot','Medium wide by default','Medium character shot','Close-up for emotion','Overhead table view'],
-  transition: ['Cut only on a narration beat','Gentle dissolve between scenes','Match cut on a repeated action','Hold the frame until the sentence ends'],
-  safeArea: ['Keep faces, captions and key props inside the central 80 percent','Keep all important action inside the central 70 percent','Reserve the lower 20 percent for captions']
+  rule: [
+    {value:'Use only props required by the approved scene',illustration:'prop-essential',title:'visual.props.essential.title',description:'visual.props.essential.description'},
+    {value:'Keep prop position and handedness between adjacent shots',illustration:'prop-continuity',title:'visual.props.continuity.title',description:'visual.props.continuity.description'},
+    {value:'Introduce props only on a narration beat',illustration:'prop-cue',title:'visual.props.cue.title',description:'visual.props.cue.description'}
+  ],
+  framing: [
+    {value:'Wide establishing shot',image:'assets/visual-camera/camera-wide.webp',title:'visual.camera.wide.title',description:'visual.camera.wide.description'},
+    {value:'Medium wide by default',image:'assets/visual-camera/camera-medium-wide.webp',title:'visual.camera.mediumWide.title',description:'visual.camera.mediumWide.description'},
+    {value:'Medium character shot',image:'assets/visual-camera/camera-medium.webp',title:'visual.camera.medium.title',description:'visual.camera.medium.description'},
+    {value:'Close-up for emotion',image:'assets/visual-camera/camera-close.webp',title:'visual.camera.close.title',description:'visual.camera.close.description'},
+    {value:'Overhead table view',image:'assets/visual-camera/camera-overhead.webp',title:'visual.camera.overhead.title',description:'visual.camera.overhead.description'}
+  ],
+  transition: [
+    {value:'Cut only on a narration beat',image:'assets/visual-camera/transition-cut.webp',title:'visual.camera.cut.title',description:'visual.camera.cut.description'},
+    {value:'Gentle dissolve between scenes',image:'assets/visual-camera/transition-dissolve.webp',title:'visual.camera.dissolve.title',description:'visual.camera.dissolve.description'},
+    {value:'Match cut on a repeated action',image:'assets/visual-camera/transition-match.webp',title:'visual.camera.match.title',description:'visual.camera.match.description'},
+    {value:'Hold the frame until the sentence ends',image:'assets/visual-camera/transition-hold.webp',title:'visual.camera.hold.title',description:'visual.camera.hold.description'}
+  ],
+  safeArea: [
+    {value:'Keep faces, captions and key props inside the central 80 percent',image:'assets/visual-camera/safe-80.webp',title:'visual.camera.safe80.title',description:'visual.camera.safe80.description'},
+    {value:'Keep all important action inside the central 70 percent',image:'assets/visual-camera/safe-70.webp',title:'visual.camera.safe70.title',description:'visual.camera.safe70.description'},
+    {value:'Reserve the lower 20 percent for captions',image:'assets/visual-camera/safe-captions.webp',title:'visual.camera.captions.title',description:'visual.camera.captions.description'}
+  ]
 };
 const LAYER_OPTIONS = ['background','far environment','midground','foreground','characters','effects'];
 // Shared static style references; never generated from project content.
@@ -72,7 +97,11 @@ function visualChoiceControl(value, key, field, multiple=false) {
   } else {
     const group=`visual-${field}-${Math.random().toString(36).slice(2)}`;
     const choices=key==='style' ? STYLE_OPTIONS : visualChoices(key,value).map(option=>typeof option==='string'?{value:option}:option);
-      let selectedValue=key==='style' && !STYLE_OPTIONS.some(option=>option.value===value) ? STYLE_OPTIONS[0].value : value;
+      if(choices.some(option=>option.image||option.illustration)) wrap.classList.add('visual-choice-grid');
+      if(key==='sound') {
+        const legend=document.createElement('p'); legend.className='visual-sound-legend'; legend.textContent=t('visual.sound.legend'); wrap.append(legend);
+      }
+      let selectedValue=key==='style' && !STYLE_OPTIONS.some(option=>option.value===value) ? STYLE_OPTIONS[0].value : (selectedVisualChoice(key,value)?.value || value);
       if(key==='occlusion' && !choices.some(option=>option.value===value)) {
         const current=String(value||'').toLowerCase();
         selectedValue=current.includes('behind foreground') ? choices[0]?.value : current.includes('in front') ? choices[1]?.value : current.includes('cross') ? choices[2]?.value : '';
@@ -83,7 +112,7 @@ function visualChoiceControl(value, key, field, multiple=false) {
       const hasImage=Boolean(key==='style'||option.image||option.illustration);
       if(hasImage) {
         label.classList.add('visual-choice-card');
-        if(option.illustration) label.append(visualOverlapIllustration(option.illustration));
+        if(option.illustration) label.append(visualChoiceIllustration(option.illustration));
         else { const image=document.createElement('img'); image.src=option.image; image.alt=t(option.title); image.loading='lazy'; image.onerror=()=>{image.hidden=true; label.classList.add('no-image');}; label.append(image); }
       }
       if(hasImage) {
@@ -109,6 +138,12 @@ function visualOverlapIllustration(mode) {
   const tree=document.createElement('i'); tree.className='art-tree';
   const ground=document.createElement('i'); ground.className='art-ground';
   art.append(sky,house,person,tree,ground); return art;
+}
+function visualChoiceIllustration(mode) {
+  if(['behind','front','cross'].includes(mode)) return visualOverlapIllustration(mode);
+  const art=document.createElement('span');art.className=`visual-option-art ${mode}`;art.setAttribute('aria-hidden','true');
+  ['frame','subject','detail','caption','wave','beat'].forEach(name=>{const part=document.createElement('i');part.className=`art-${name}`;art.append(part);});
+  return art;
 }
 const intakeFields = {source:'source-text', audience:'flow-audience', direction:'flow-direction', tier:'flow-tier', language:'flow-language', engine:'flow-engine', voice:'flow-voice', pacing:'flow-pacing', cast:'flow-cast', music:'flow-music', interaction:'flow-interaction'};
 const jobLabels = {running:'job.running', succeeded:'job.succeeded', failed:'job.failed', interrupted:'job.interrupted', cancelled:'job.cancelled'};
@@ -218,14 +253,16 @@ function selectedVisualChoice(key, value) {
 }
 function renderSelectedVisualChoice(target, key, value) {
   const option=selectedVisualChoice(key,value);
-  if(!option || !option.image) return;
+  if(!option || (!option.image && !option.illustration)) return;
   target.classList.add('visual-selected-choice');
-  const image=document.createElement('img'); image.src=option.image; image.alt=t(option.title); image.loading='lazy';
-  image.onerror=()=>{image.hidden=true;};
+  const image=option.illustration ? visualChoiceIllustration(option.illustration) : document.createElement('img');
+  if(option.image){image.src=option.image;image.alt=t(option.title);image.loading='lazy';image.onerror=()=>{image.hidden=true;};}
   const copy=document.createElement('span'); copy.className='visual-selected-choice-copy';
   const title=document.createElement('strong'); title.textContent=t(option.title);
   const description=document.createElement('small'); description.textContent=t(option.description);
-  copy.append(title,description); target.replaceChildren(image,copy);
+  copy.append(title,description);
+  if(key==='sound') { const legend=document.createElement('small'); legend.className='visual-sound-legend-copy'; legend.textContent=t('visual.sound.legend'); copy.append(legend); target.classList.add('visual-selected-sound'); }
+  target.replaceChildren(image,copy);
   if(value && value!==option.value) {
     const source=document.createElement('small'); source.className='visual-selected-source'; source.textContent=readableText(value);
     copy.append(source);
@@ -267,6 +304,12 @@ function readableLayer(layer) {
   const title=t(`visual.layer.${key}.title`); const description=t(`visual.layer.${key}.description`);
   return {title:title===`visual.layer.${key}.title`?String(layer):title,description:description===`visual.layer.${key}.description`?'':description};
 }
+function visualLayerIllustration(layer) {
+  const key=String(layer||'').toLowerCase().replace(/\s+/g,'-');
+  const art=document.createElement('span');art.className=`visual-layer-art layer-${key}`;art.setAttribute('aria-hidden','true');
+  for(let index=0;index<3;index++){const plane=document.createElement('i');plane.className=`layer-plane plane-${index+1}`;art.append(plane);}
+  const subject=document.createElement('i');subject.className='layer-subject';art.append(subject);return art;
+}
 function refreshLayerEditor(list) {
   [...list.children].forEach((step,index)=>{
     step.querySelector('.layer-index').textContent=String(index+1);
@@ -281,6 +324,7 @@ function renderLayerEditor(layers, editable=false) {
     const step=document.createElement('li'); step.className='layer-step';
     const number=document.createElement('span'); number.className='layer-index'; number.textContent=String(index+1);
     const copy=document.createElement('span'); copy.className='layer-copy';
+    step.append(visualLayerIllustration(layer));
     const info=readableLayer(layer); const label=document.createElement('strong'); label.textContent=info.title; copy.append(label);
     if(info.description){const desc=document.createElement('small'); desc.textContent=info.description; copy.append(desc);}
     step.append(number,copy);
@@ -307,9 +351,9 @@ function renderVisualCollection(value, kind, editable=false) {
     const fields=Object.entries(item).filter(([key])=>!['name','shot','id','layers',...(editable&&kind==='sets'?['occlusion']:[])].includes(key)).map(([key,val])=>[visualFieldLabel(key),val]);
     const card=visualItem(title,fields);
     card.querySelectorAll('.visual-field dd').forEach((detail, fieldIndex)=>{ const key=Object.keys(item).filter(key=>!['name','shot','id','layers'].includes(key))[fieldIndex]; detail.dataset.visualKey=key; });
-    if(kind==='characters') card.querySelectorAll('.visual-field dd').forEach(detail=>{
+    card.querySelectorAll('.visual-field dd').forEach(detail=>{
       const key=detail.dataset.visualKey;
-      if(key==='design'||key==='continuity') renderSelectedVisualChoice(detail,key,item[key]);
+      if(VISUAL_OPTIONS[key]) renderSelectedVisualChoice(detail,key,item[key]);
     });
     if(editable&&kind==='sets') {
       card.classList.add('visual-set-editor');
@@ -348,6 +392,9 @@ function renderVisualSection(title, value, kind, editable=false) {
   if(kind==='style') {
     const hint=document.createElement('p'); hint.className='help'; hint.textContent=t('visual.style.referenceHint'); card.append(hint);
   }
+  if(kind==='cameraRules') {
+    const hint=document.createElement('p');hint.className='help';hint.textContent=t('visual.camera.referenceHint');card.append(hint);
+  }
   if(kind==='sets' && editable) {
     const guide=document.createElement('aside');guide.className='visual-set-guide';
     const title=document.createElement('strong');title.textContent=t('visual.set.whatYouDecide');
@@ -374,7 +421,12 @@ function renderVisualSection(title, value, kind, editable=false) {
       renderSelectedVisualChoice(selected, 'style', value);
       if(!selected.classList.contains('visual-selected-choice')) selected.textContent=readableText(value,t('stage.notGenerated'));
       card.append(selected);
-    } else { const copy=document.createElement('p'); copy.className='visual-copy'; copy.textContent=readableText(value,t('stage.notGenerated')); card.append(copy); }
+    } else {
+      const selected=document.createElement('div');selected.className='visual-copy';
+      renderSelectedVisualChoice(selected,'sound',value);
+      if(!selected.classList.contains('visual-selected-choice')) selected.textContent=readableText(value,t('stage.notGenerated'));
+      card.append(selected);
+    }
   }
   else if(kind==='cameraRules') card.append(renderVisualCollection(value,'camera',editable));
   else {

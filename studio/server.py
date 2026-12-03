@@ -14,7 +14,6 @@ import sys
 import tempfile
 import urllib.parse
 import zipfile
-import shlex
 import threading
 from http.server import SimpleHTTPRequestHandler
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -42,6 +41,7 @@ load_project_env()
 from projects import ProjectStore
 from workflow import Workflow
 from workflow_contract import set_artifact
+from audio_alignment import align_audio
 
 STORE = ProjectStore(Path.home() / '.papermorph-studio' / 'projects')
 FLOW = Workflow(STORE)
@@ -159,36 +159,6 @@ def build_delivery_bundle(project, state, formats):
         return total.read_bytes(), manifest
     finally:
         shutil.rmtree(delivery, ignore_errors=True)
-
-
-def align_audio(audio_path, text, duration):
-    """Create Papermorph word timings through the local Whisper adapter.
-
-    Uploads are deliberately blocked when the aligner is unavailable; a full-line
-    caption is not a valid substitute for Papermorph's word-driven animation.
-    """
-    words = [word for word in re.findall(r"[\w\u4e00-\u9fff']+", text or '') if word]
-    if not words:
-        return {'dur': round(duration, 3), 'marks': {}, 'cues': [], 'words': [], 'alignment': 'aligned', 'method': 'empty'}
-    whisper = shutil.which('whisper')
-    if not whisper:
-        raise ValueError('上传音频需要本地 Whisper 逐词对齐器；请安装 whisper 后重试')
-    with tempfile.TemporaryDirectory() as temp:
-        result = subprocess.run([whisper, str(audio_path), '--model', 'tiny', '--output_format', 'json', '--output_dir', temp, '--word_timestamps', 'True'], capture_output=True, text=True, timeout=900)
-        if result.returncode:
-            raise ValueError((result.stderr or result.stdout)[-1200:])
-        report = Path(temp) / (Path(audio_path).stem + '.json')
-        if not report.is_file():
-            raise ValueError('Whisper 未返回逐词时间')
-        payload = json.loads(report.read_text())
-    aligned = []
-    for segment in payload.get('segments', []):
-        for word in segment.get('words', []):
-            if word.get('word') and word.get('start') is not None:
-                aligned.append([round(float(word['start']), 3), word['word'].strip()])
-    if not aligned:
-        raise ValueError('Whisper 未识别到可用的逐词时间')
-    return {'dur': round(duration, 3), 'marks': {}, 'cues': [[t, w] for t, w in aligned], 'words': aligned, 'alignment': 'aligned', 'method': 'whisper'}
 
 
 def build(project, destination, allow_missing_audio=False):
@@ -323,7 +293,7 @@ class Handler(BaseHTTPRequestHandler):
                 static = {'/': 'index.html', '/index.html': 'index.html', '/studio.css': 'studio.css', '/studio.js': 'studio.js', '/workflow-ui.js': 'workflow-ui.js', '/i18n.js': 'i18n.js', '/branding/ontoscience-symbol.svg': 'branding/ontoscience-symbol.svg', '/branding/ontoscience-lockup-horizontal.svg': 'branding/ontoscience-lockup-horizontal.svg', '/branding/ontoscience-lockup-vertical.svg': 'branding/ontoscience-lockup-vertical.svg'}
                 static['/branding/ontoscience-logo.png'] = 'branding/ontoscience-logo.png'
                 static['/captions.js'] = 'captions.js'
-                asset_match = re.fullmatch(r'/assets/(visual-styles|visual-character-design|visual-continuity)/([a-z0-9-]+\.(?:svg|webp))', path)
+                asset_match = re.fullmatch(r'/assets/(visual-styles|visual-character-design|visual-continuity|visual-sound|visual-camera)/([a-z0-9-]+\.(?:svg|webp))', path)
                 if asset_match:
                     static[path] = f'assets/{asset_match.group(1)}/{asset_match.group(2)}'
                 if path not in static:
@@ -408,7 +378,7 @@ class Handler(BaseHTTPRequestHandler):
                     (assets / (sid + '.json')).write_text(json.dumps({'text': scene['narration'], 'timing': timing}, ensure_ascii=False))
                 finally:
                     staged.unlink(missing_ok=True)
-                return self.respond(200, {'ok': True, 'duration': duration, 'alignment': 'aligned'})
+                return self.respond(200, {'ok': True, 'duration': duration, 'alignment': 'aligned', 'method': timing['method']})
             if path == '/api/voice':
                 scene = next(s for s in project['scenes'] if s['id'] == data['sceneId'])
                 engine = data['engine']

@@ -230,7 +230,7 @@ class Workflow:
             elif action == 'sound-aligned':
                 if data.get('alignment') != 'aligned':
                     raise ValueError('音频必须完成逐词对齐后才能进入粗剪')
-                state = set_artifact(state, 'soundPackage', 'aligned', version=1, alignment=data.get('method', 'whisper'))
+                state = set_artifact(state, 'soundPackage', 'aligned', version=1, alignment=data.get('method', 'configured-aligner'))
                 state['contract']['stage'] = 'animatic'
             elif action == 'approve-animatic':
                 if state['contract']['artifacts']['soundPackage'].get('status') != 'aligned':

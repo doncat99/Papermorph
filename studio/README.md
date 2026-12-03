@@ -33,7 +33,7 @@ The six format values are defined in `.claude/skills/papermorph/SKILL.md` under 
 | Script/storyboard collaboration | Editable persisted chapter plan, feedback-based regeneration, explicit approval | Contract and browser checks; agent regeneration depends on model access |
 | Pilot, review, revision, full-book continuation | Separate persisted jobs; approved workspace reused as anchor | One real Edge pilot verified; full-book continuation and revision still need a real generation acceptance run |
 | Tier-specific visuals and interaction | Agent reads original references and scripts, receives approved storyboard and user choices | Each generated result requires visual review; selecting a tier alone is not proof of support |
-| Narration | Edge, local English Kokoro, uploaded source recordings; optional voice selection | Edge pilot verified; Kokoro runtime remains environment-dependent; uploaded audio is blocked until local Whisper word alignment succeeds |
+| Narration | Edge, local English Kokoro, uploaded source recordings; optional voice selection | Edge/Kokoro use timings returned by `tts.py`; uploads are aligned against the supplied narration text through a replaceable adapter |
 | Static delivery | Sandbox preview, host checks, ZIP of generated static directory | Real sample verified |
 | MP4/SRT, SCORM/item banks/citations | Delivery page invokes the original Papermorph exporters and records per-format status in `manifest.json` | MP4/SRT require `uv`, Playwright, Chromium, numpy and ffmpeg; item bank is `not_applicable` when the approved book has no native item-bank source |
 | Paid images, ElevenLabs, generated video | Original adapters remain in the Skill | Studio jobs prohibit paid calls; provider/budget/quote controls not implemented |
@@ -46,7 +46,7 @@ Audio options:
 
 - **Edge TTS** uses the existing `tts.py` pipeline and needs network access. It emits audio, duration, caption cues, and word marks.
 - **Kokoro** uses the same pipeline locally. Its first run downloads model data; this studio offers English voices because Kokoro word timing in the existing pipeline is English only.
-- **Upload recording**: upload source audio and mention its intended use in the direction for the agent. The Studio calls the local `whisper` executable with word timestamps and fails closed when it is unavailable or returns no words; a full-line caption cannot enter animatic. The manual editor also accepts MP3/WAV/M4A, transcodes with `ffmpeg` and reads duration with `ffprobe`.
+- **Upload recording**: the known narration text is aligned to the recording; Whisper is only the default compatibility adapter, not a requirement for generated Edge/Kokoro audio. To use a forced aligner or another local service, set `PAPERMORPH_AUDIO_ALIGNER=command` and `PAPERMORPH_AUDIO_ALIGNER_COMMAND` in the repository `.env`. The command receives JSON on stdin (`audioPath`, `text`, `duration`) and must print JSON on stdout containing `words`, either as `{ "words": [{"start": 0.0, "word": "..."}] }` or `[time, word]` pairs. The Studio validates and normalizes the result before allowing the animatic. Upload still requires a successful word alignment; a full-line caption is not sufficient. The manual editor accepts MP3/WAV/M4A, transcodes with `ffmpeg` and reads duration with `ffprobe`.
 
 Kokoro has not yet completed a successful runtime verification on this machine; dependency downloads previously timed out.
 
