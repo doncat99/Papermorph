@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OntoScience Studio</title>
+  <link rel="icon" href="branding/ontoscience-logo.png" type="image/png">
+  <link rel="stylesheet" href="studio.css">
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand"><img class="brand-logo" src="branding/ontoscience-logo.png" alt=""><span data-i18n="brand.name">OntoScience</span><strong data-i18n="brand.studio">Studio</strong></div>
+      <div class="project-actions">
+        <select id="projects" aria-label="选择项目" data-i18n-aria="action.selectProject"><option value="" data-i18n-option="action.selectProject">选择项目</option></select>
+        <button id="new-project" type="button" class="quiet" data-i18n="action.newProject">新建项目</button>
+        <button id="start-tour" type="button" class="text-button" data-i18n="action.tour">制作向导</button>
+        <label class="locale-control"><span class="sr-only" data-i18n="locale.label">界面语言</span><select id="ui-language" aria-label="界面语言" data-i18n-aria="locale.label"><option value="zh">中文</option><option value="en">English</option></select></label>
+      </div>
+      <div class="save-actions"><span id="save-state" aria-live="polite" data-i18n="state.ready">就绪</span><button id="save" type="button" class="quiet" disabled data-i18n="action.save">保存</button><button id="export" type="button" class="primary" disabled data-i18n="action.export">导出静态书</button></div>
+    </header>
+    <main id="pipeline" class="pipeline" hidden>
+      <div class="flow-heading"><div><small data-i18n="brand.product">OntoScience 制作流程</small><h1 id="flow-title"></h1></div><button id="open-editor" class="quiet" type="button" data-i18n="action.refine">分镜精修</button></div>
+      <nav id="flow-nav" class="flow-nav" aria-label="制作阶段" data-i18n-aria="nav.stages">
+        <button type="button" data-stage="intake" data-i18n="stage.intake">1 · 理解作品</button><button type="button" data-stage="plan" data-i18n="stage.plan">2 · 故事包</button><button type="button" data-stage="visual" data-i18n="stage.visual">3 · 视觉包</button><button type="button" data-stage="animatic" data-i18n="stage.animatic">4 · 粗剪</button><button type="button" data-stage="production" data-i18n="stage.production">5 · 完整制作</button><button type="button" data-stage="review" data-i18n="stage.review">6 · 导演审查</button><button type="button" data-stage="delivery" data-i18n="stage.delivery">7 · 交付</button>
+      </nav>
+      <div class="flow-layout">
+        <div class="flow-content">
+          <section data-panel="intake">
+            <h2 data-i18n="intake.title">这次想做什么作品？</h2>
+            <form id="intake-form">
+              <label for="source-text" data-i18n="label.sourceText">原始内容或创作想法</label><textarea id="source-text" rows="7" maxlength="100000" data-i18n-placeholder="placeholder.source" placeholder="粘贴故事、教材内容，或写下你想讲述的主题…"></textarea>
+              <div class="source-upload"><button id="add-source" type="button" class="source-picker" data-i18n="source.add">添加源文件</button><input id="source-files" aria-label="添加源文件" data-i18n-aria="source.file" type="file" accept=".pdf,.txt,.md,.png,.jpg,.jpeg,.webp,.mp3,.wav,.m4a" multiple hidden><span id="source-help" data-i18n="source.help">PDF / 文字 / 图片 / 音频 · 单个 25 MB</span></div>
+              <ul id="source-list" class="source-list"></ul>
+              <h3 data-i18n="label.direction">制作方向</h3>
+              <div class="direction-grid">
+                <label><span data-i18n="label.format">作品形式</span><select id="flow-tier"><option value="picture" data-i18n-option="format.picture">故事绘本</option><option value="lesson" data-i18n-option="format.lesson">动画课程</option><option value="documentary" data-i18n-option="format.documentary">讲述纪录片</option><option value="shorts" data-i18n-option="format.shorts">竖屏短片</option><option value="scroll" data-i18n-option="format.scroll">滚动叙事</option><option value="explore" data-i18n-option="format.explore">交互探索</option></select></label>
+                <label><span data-i18n="label.audience">面向谁</span><input id="flow-audience" maxlength="400" data-i18n-placeholder="placeholder.audience" placeholder="例如：6–9 岁儿童"></label>
+                <label><span data-i18n="label.language">语言</span><select id="flow-language"><option value="zh">中文</option><option value="en">English</option></select></label>
+                <label><span data-i18n="label.voiceSource">旁白来源</span><select id="flow-engine"><option value="edge" data-i18n-option="engine.edge">Edge · 在线免费</option><option value="kokoro" data-i18n-option="engine.kokoro">Kokoro · 本地英文</option></select></label>
+                <label><span data-i18n="label.voice">旁白声音</span><input id="flow-voice" maxlength="100" data-i18n-placeholder="placeholder.voice" placeholder="留空由 OntoScience 推荐，如 zh-CN-XiaoxiaoNeural"></label>
+                <label><span data-i18n="label.pacing">时长与节奏</span><input id="flow-pacing" maxlength="400" data-i18n-placeholder="placeholder.pacing" placeholder="留空按内容安排"></label>
+              </div>
+              <label id="interaction-label" for="flow-interaction">互动与练习</label><textarea id="flow-interaction" rows="2" maxlength="3000"></textarea>
+              <details><summary data-i18n="details.cast">角色与声音设计</summary><label for="flow-cast" data-i18n="label.cast">角色与配音要求</label><textarea id="flow-cast" rows="2" maxlength="3000" data-i18n-placeholder="placeholder.cast" placeholder="角色、性格、声音；留空由方案推荐"></textarea><label for="flow-music" data-i18n="label.music">音乐与音效</label><textarea id="flow-music" rows="2" maxlength="1000" data-i18n-placeholder="placeholder.music" placeholder="留空由方案推荐，可指定上传的音乐或录音"></textarea></details>
+              <label for="flow-direction" data-i18n="label.style">风格与其他要求</label><textarea id="flow-direction" rows="3" maxlength="3000" data-i18n-placeholder="placeholder.style" placeholder="例如：温柔的剪纸风格，保留故事结尾，用上传的录音作为旁白"></textarea>
+              <div class="flow-actions"><button id="save-intake" type="button" class="quiet" data-i18n="action.saveMaterials">保存材料</button><button id="plan-start" type="submit" class="primary" data-i18n="action.makePlan">生成制作方案</button></div>
+            </form>
+          </section>
+          <section data-panel="plan" hidden>
+            <h2 data-i18n="plan.title">确认制作方案</h2><div id="plan-empty" class="flow-empty" data-i18n="plan.empty">尚未生成方案</div><div id="plan-content"></div>
+            <div id="plan-tools" hidden><button id="add-chapter" type="button" class="quiet" data-i18n="action.addChapter">添加章节</button><span id="plan-save-state" role="status"></span><label for="plan-feedback" data-i18n="label.planFeedback">方案修改意见</label><textarea id="plan-feedback" rows="3" maxlength="5000" data-i18n-placeholder="placeholder.planFeedback" placeholder="写下需要调整的内容，OntoScience 会据此修改方案"></textarea></div>
+            <div class="flow-actions"><button id="edit-direction" type="button" class="quiet" data-i18n="action.adjust">调整材料与方向</button><button id="save-plan" type="button" class="quiet" data-i18n="action.savePlan">保存方案</button><button id="retry-plan" type="button" class="quiet" data-i18n="action.regenerate">重新生成</button><button id="approve-plan" type="button" class="primary" data-i18n="action.approvePlan">确认方案，制作样片</button></div>
+          </section>
+          <section data-panel="visual" hidden>
+            <div class="stage-kicker" data-i18n="visual.kicker">阶段 3 · 视觉包</div>
+            <h2 data-i18n="visual.title">确认视觉包</h2>
+            <p class="stage-intro" data-i18n="visual.intro">把角色、场景、道具和镜头规则固定下来，后续每个镜头都按这套设定制作。</p>
+            <div id="visual-state" class="stage-state" role="status"></div>
+            <div id="visual-tabs" class="visual-tabs" role="tablist" aria-label="Visual package sections"></div>
+            <div id="visual-step-meta" class="visual-step-meta" role="status"></div>
+            <div id="visual-content" class="package-grid"></div>
+            <div id="visual-review-panel" class="visual-review-panel">
+              <div class="visual-review-header"><div><h3 data-i18n="visual.reviewTitle">先审阅，再决定</h3><p class="help" data-i18n="visual.reviewInstructions">你可以直接改写视觉设定，或告诉 OntoScience 哪些地方需要重做。</p></div><span id="visual-review-state" class="status-badge"></span></div>
+              <label for="visual-feedback" data-i18n="visual.feedbackLabel">修改建议</label>
+              <textarea id="visual-feedback" rows="4" maxlength="10000" data-i18n-placeholder="visual.feedbackPlaceholder" placeholder="例如：小红帽始终保持在房子前景层后面；森林颜色更明亮"></textarea>
+              <label for="visual-feedback-scope" data-i18n="visual.scopeLabel">建议范围</label>
+              <select id="visual-feedback-scope"><option value="all" data-i18n-option="visual.scopeAll">整个视觉包</option><option value="characters" data-i18n-option="visual.scopeCharacters">角色设定</option><option value="sets" data-i18n-option="visual.scopeSets">场景与图层</option><option value="cameraRules" data-i18n-option="visual.scopeCamera">镜头规则</option><option value="sound" data-i18n-option="visual.scopeSound">声音方向</option></select>
+              <div class="flow-actions"><button id="visual-request" type="button" class="quiet" data-i18n="visual.requestChanges">提交建议并重新生成</button></div>
+            </div>
+            <div class="flow-actions visual-actions"><button id="visual-previous" type="button" class="quiet" data-i18n="visual.previous">上一步</button><button id="visual-next" type="button" class="quiet" data-i18n="visual.next">保存并继续</button><button id="visual-edit" type="button" class="quiet" data-i18n="visual.editPackage">编辑视觉包</button><button id="visual-save" type="button" class="quiet" data-i18n="visual.save">保存修改</button><button id="visual-generate" type="button" class="quiet" data-i18n="visual.generate">生成视觉包</button><button id="visual-retry" type="button" class="quiet" data-i18n="visual.retry">重试视觉包</button><button id="visual-approve" type="button" class="primary" data-i18n="visual.approve">确认视觉包，进入粗剪</button></div>
+          </section>
+          <section data-panel="animatic" hidden>
+            <div class="stage-kicker" data-i18n="animatic.kicker">阶段 4 · 粗剪</div>
+            <h2 data-i18n="animatic.title">审阅粗剪与字幕</h2>
+            <p class="stage-intro" data-i18n="animatic.intro">先确认节奏、旁白、字幕和镜头因果，再投入完整美术制作。</p>
+            <div id="animatic-state" class="stage-state" role="status"></div>
+            <div id="animatic-blockers" class="flow-error" hidden></div>
+            <div id="animatic-content" class="animatic-list"></div>
+            <div class="flow-actions"><button id="animatic-preview" type="button" class="quiet" data-i18n="animatic.preview">打开粗剪预览</button><button id="animatic-approve" type="button" class="primary" data-i18n="animatic.approve">确认粗剪，进入完整制作</button></div>
+          </section>
+          <section data-panel="production" hidden>
+            <h2 id="production-heading" data-i18n="production.title">自动制作样片</h2><div id="production-status" class="production-status" role="status"></div>
+            <ol class="production-steps"><li data-i18n="production.step1">读取已确认的方案与素材</li><li data-i18n="production.step2">制作脚本、分镜、画面与动画</li><li data-i18n="production.step3">生成旁白与时间信息</li><li data-i18n="production.step4">构建静态书，运行检查</li></ol>
+            <p id="job-error" class="flow-error" role="alert" hidden></p>
+            <div class="flow-actions"><button id="cancel-job" type="button" class="quiet" data-i18n="production.stop">停止任务</button><button id="verify-existing" type="button" class="quiet" data-i18n="action.verify">重新验收已有文件</button><button id="retry-job" type="button" class="primary" data-i18n="production.retry">重试任务</button><button id="go-review" type="button" class="primary" data-i18n="production.review">审阅样片</button></div>
+          </section>
+          <section data-panel="review" hidden>
+            <h2 data-i18n="review.title">审阅与修改</h2><div id="review-empty" class="flow-empty" data-i18n="review.empty">样片完成后在这里审阅</div>
+            <div id="review-content" hidden><div class="caption-controls" data-caption-player="generated-player"><label><input type="checkbox" disabled><span data-i18n="captions.toggle">显示字幕</span></label><span role="status" aria-live="polite"></span></div><div class="generated-preview"><iframe id="generated-player" title="自动生成的 OntoScience 样片" data-i18n-title="review.player" sandbox="allow-scripts allow-downloads" allow="autoplay"></iframe></div>
+              <details><summary data-i18n="review.report">制作报告与检查结果</summary><pre id="artifact-report"></pre><pre id="artifact-checks"></pre></details>
+              <label for="review-feedback" data-i18n="label.reviewFeedback">修改意见</label><div class="revision-composer"><textarea id="review-feedback" rows="3" maxlength="5000" data-i18n-placeholder="placeholder.reviewFeedback" placeholder="例如：第一幕节奏慢一点，把小船改成红色…"></textarea><div id="review-image-list" class="review-image-list" aria-live="polite"></div></div>
+              <div class="revision-evidence"><div class="revision-evidence-actions"><button id="attach-review-image" class="quiet" type="button" data-i18n="review.attachImage">附加参考图片</button><span data-i18n="review.imageLimit">最多 4 张，每张不超过 8 MB</span><input id="review-image-files" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden></div></div>
+              <fieldset class="delivery-options"><legend data-i18n="delivery.formats">交付格式</legend><label><input type="checkbox" name="delivery-format" value="static" checked> <span data-i18n="delivery.static">静态书 ZIP</span></label><label><input type="checkbox" name="delivery-format" value="mp4" checked> <span>MP4</span></label><label><input type="checkbox" name="delivery-format" value="srt" checked> <span>SRT 字幕</span></label><label><input type="checkbox" name="delivery-format" value="scorm" checked> <span>SCORM 2004</span></label><label><input type="checkbox" name="delivery-format" value="item-bank" checked> <span data-i18n="delivery.items">Item bank</span></label></fieldset>
+              <p id="delivery-status" class="audio-state" role="status"></p><div class="flow-actions"><button id="revise" type="button" class="quiet" data-i18n="action.revise">按意见修改</button><button id="verify-artifact" type="button" class="quiet" data-i18n="action.verify">重新验收已有文件</button><button id="approve-artifact" type="button" class="quiet" data-i18n="action.approve">确认成品</button><button id="continue-book" type="button" class="primary" data-i18n="action.continue">按方案制作其余章节</button><button id="generated-export" type="button" class="primary" data-i18n="delivery.export">导出交付包</button></div>
+            </div>
+          </section>
+          <section data-panel="delivery" hidden>
+            <div class="stage-kicker" data-i18n="delivery.kicker">阶段 7 · 交付</div>
+            <h2 data-i18n="delivery.title">准备交付</h2>
+            <p class="stage-intro" data-i18n="delivery.intro">所有格式会从同一份已审阅作品生成，先确认导演审查通过。</p>
+            <div id="delivery-state" class="stage-state" role="status"></div>
+            <div id="delivery-content" class="delivery-grid"></div>
+            <div class="flow-actions"><button id="delivery-review" type="button" class="quiet" data-i18n="delivery.review">返回导演审查</button><button id="delivery-export-action" type="button" class="primary" data-i18n="delivery.export">导出交付包</button></div>
+          </section>
+        </div>
+        <aside class="flow-context"><h2 data-i18n="context.title">制作状态</h2><dl><dt data-i18n="context.project">当前项目</dt><dd id="context-title"></dd><dt data-i18n="context.runner">执行环境</dt><dd id="runner-state" data-i18n="context.checking">正在检查…</dd><dt data-i18n="context.job">当前任务</dt><dd id="context-status"></dd><dt data-i18n="context.approval">审阅状态</dt><dd id="context-approval"></dd></dl><details id="job-details"><summary data-i18n="context.log">执行记录</summary><pre id="job-log">暂无任务记录</pre></details></aside>
+      </div>
+    </main>
+    <div id="editor-toolbar" class="editor-toolbar" hidden><button id="back-pipeline" type="button" class="quiet" data-i18n="action.backToFlow">返回制作流程</button><span data-i18n="action.refine">分镜精修</span></div>
+    <div class="workspace" id="workspace" hidden>
+      <aside class="sidebar">
+        <div class="section-head"><div><small>CHAPTER 01</small><h2 data-i18n="editor.chapter">分镜</h2></div><button id="add-scene" type="button" class="square" title="添加分镜" aria-label="添加分镜" data-i18n-title="editor.addScene" data-i18n-aria="editor.addScene">+</button></div>
+        <ol id="scene-list" class="scene-list"></ol>
+        <div class="library"><div class="library-head"><small data-i18n="editor.library">素材库</small><span id="asset-count"></span></div><div id="asset-list" class="asset-list"></div></div>
+        <div class="asset-note"><span class="dot"></span><span data-i18n="editor.localAssets">素材存于本机项目目录</span></div>
+      </aside>
+      <main class="main">
+        <div class="main-head"><div><small data-i18n="editor.preview">作品预览</small><h1 id="project-title"></h1></div><button id="preview" type="button" class="quiet" data-i18n="editor.refresh">刷新预览</button></div>
+        <div class="caption-controls" data-caption-player="player"><label><input type="checkbox" disabled><span data-i18n="captions.toggle">显示字幕</span></label><span role="status" aria-live="polite"></span></div>
+        <div class="preview-frame" id="preview-frame"><div id="preview-empty" class="preview-empty"><img class="preview-glyph" src="branding/ontoscience-logo.png" alt=""><p data-i18n="preview.empty">添加分镜后预览作品</p></div><iframe id="player" title="OntoScience 播放器预览" hidden></iframe></div>
+        <div class="timeline-head"><div><small data-i18n="editor.sequence">播放顺序</small><h2 data-i18n="editor.timeline">时间线</h2></div><span id="scene-count"></span></div>
+        <div id="timeline" class="timeline"></div>
+      </main>
+      <aside class="inspector" id="inspector">
+        <div class="section-head"><div><small>SCENE EDITOR</small><h2 data-i18n="editor.settings">分镜设置</h2></div></div>
+        <div id="inspector-empty" class="inspector-empty" data-i18n="editor.empty">选择一个分镜开始编辑</div>
+        <div id="inspector-fields" hidden>
+          <label><span data-i18n="label.sceneTitle">分镜标题</span><input id="scene-title" maxlength="160" data-i18n-placeholder="placeholder.sceneTitle" placeholder="给分镜命名"></label>
+          <label><span data-i18n="label.visualText">画面文字</span><textarea id="scene-visual" rows="3" maxlength="1000" data-i18n-placeholder="placeholder.visual" placeholder="出现在画面中的文字"></textarea></label>
+          <div class="field-label" data-i18n="label.sceneAsset">画面素材</div>
+          <div id="image-preview" class="image-preview"><span data-i18n="image.empty">尚未添加图片</span></div>
+          <div class="inline-actions"><button id="pick-image" type="button" class="quiet" data-i18n="action.uploadImage">上传图片</button><button id="remove-image" type="button" class="text-button" data-i18n="action.remove">移除</button></div>
+          <input id="image-file" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+          <label><span data-i18n="label.motion">画面动效</span><select id="scene-motion"><option value="still" data-i18n-option="motion.still">静止</option><option value="fade" data-i18n-option="motion.fade">淡入</option><option value="push" data-i18n-option="motion.push">轻推镜头</option></select></label>
+          <div class="divider"></div>
+          <label><span data-i18n="label.narration">旁白文稿</span><textarea id="scene-narration" rows="5" maxlength="5000" data-i18n-placeholder="placeholder.narration" placeholder="输入这一幕的旁白"></textarea></label>
+          <div class="field-label" data-i18n="label.audioSource">音频来源</div>
+          <div class="segmented" role="group" aria-label="音频来源" data-i18n-aria="label.audioSource"><button type="button" data-mode="edge" class="active">Edge TTS</button><button type="button" data-mode="kokoro">Kokoro</button><button type="button" data-mode="upload" data-i18n="action.uploadAudio">上传录音</button></div>
+          <div id="voice-controls"><label><span data-i18n="voice.label">声音</span><select id="voice"><option value="zh-CN-XiaoxiaoNeural" data-i18n-option="voice.xiaoxiao">晓晓 · 中文女声</option><option value="zh-CN-YunxiNeural" data-i18n-option="voice.yunxi">云希 · 中文男声</option><option value="en-US-JennyNeural" data-i18n-option="voice.jenny">Jenny · English</option><option value="en-US-GuyNeural" data-i18n-option="voice.guy">Guy · English</option></select></label><button id="generate" type="button" class="full primary" data-i18n="action.generateNarration">生成旁白</button></div>
+          <div id="upload-controls" hidden><button id="pick-audio" type="button" class="full quiet" data-i18n="action.uploadAudioFormats">上传 MP3 / WAV / M4A</button><input id="audio-file" type="file" accept="audio/mpeg,audio/wav,audio/mp4,.mp3,.wav,.m4a" hidden><p class="help" data-i18n="audio.alignment">上传后必须经过本地 Whisper 逐词对齐，未对齐不能进入粗剪。</p></div>
+          <p id="audio-state" class="audio-state" aria-live="polite" data-i18n="audio.empty">未生成音频</p>
+          <div class="divider"></div>
+          <div class="inline-actions end"><button id="move-up" type="button" class="square" title="上移分镜" aria-label="上移分镜" data-i18n-title="scene.moveUp" data-i18n-aria="scene.moveUp">↑</button><button id="move-down" type="button" class="square" title="下移分镜" aria-label="下移分镜" data-i18n-title="scene.moveDown" data-i18n-aria="scene.moveDown">↓</button><button id="delete-scene" type="button" class="danger" data-i18n="action.deleteScene">删除分镜</button></div>
+        </div>
+      </aside>
+    </div>
+    <div id="welcome" class="welcome"><div class="welcome-inner"><img class="welcome-logo" src="branding/ontoscience-logo.png" alt="OntoScience"><h1 data-i18n="welcome.title">OntoScience 制作工作台</h1><button id="welcome-new" type="button" class="primary" data-i18n="action.createProject">创建项目</button></div></div>
+  </div>
+  <dialog id="new-dialog"><form method="dialog" id="new-form"><h2 data-i18n="dialog.newProject">新建项目</h2><label><span data-i18n="label.workTitle">作品名称</span><input id="new-title" maxlength="160" required data-i18n-placeholder="placeholder.newTitle" placeholder="例如：海边的故事"></label><div class="dialog-actions"><button value="cancel" type="button" id="cancel-new" class="quiet" data-i18n="action.cancel">取消</button><button type="submit" class="primary" data-i18n="action.createProject">创建项目</button></div></form></dialog>
+  <div id="toast" role="status" aria-live="polite" hidden></div>
+  <div id="tour" hidden>
+    <div id="tour-spotlight" aria-hidden="true"></div>
+    <section id="tour-card" role="dialog" aria-labelledby="tour-title" aria-describedby="tour-description" tabindex="-1">
+      <div class="tour-heading"><span id="tour-progress"></span><button id="tour-close" type="button" class="text-button" aria-label="跳过制作向导" data-i18n-aria="tour.skip" data-i18n="tour.skip">跳过</button></div>
+      <h2 id="tour-title"></h2><p id="tour-description"></p>
+      <div class="tour-actions"><button id="tour-back" type="button" class="quiet" data-i18n="tour.previous">上一步</button><button id="tour-next" type="button" class="primary" data-i18n="tour.next">下一步</button></div>
+    </section>
+  </div>
+  <script src="i18n.js" defer></script>
+  <script src="captions.js" defer></script>
+  <script src="workflow-ui.js" defer></script>
+  <script src="studio.js" defer></script>
+</body>
+</html>

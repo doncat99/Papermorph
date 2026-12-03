@@ -1,0 +1,474 @@
+"""Run the local Papermorph authoring studio."""
+import argparse
+import base64
+import hashlib
+import html
+import json
+import mimetypes
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import urllib.parse
+import zipfile
+import shlex
+import threading
+from http.server import SimpleHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+
+def load_project_env():
+    """Load the local Studio environment without adding a dotenv dependency."""
+    env_file = ROOT / '.env'
+    if not env_file.is_file():
+        return
+    for raw in env_file.read_text(encoding='utf-8').splitlines():
+        line = raw.strip()
+        if not line or line.startswith('#') or '=' not in line:
+            continue
+        key, value = line.split('=', 1)
+        key, value = key.strip(), value.strip()
+        if key and value and key not in os.environ:
+            os.environ[key] = value.strip('"\'')
+
+load_project_env()
+
+from projects import ProjectStore
+from workflow import Workflow
+from workflow_contract import set_artifact
+
+STORE = ProjectStore(Path.home() / '.papermorph-studio' / 'projects')
+FLOW = Workflow(STORE)
+UPLOAD = re.compile(r'^[0-9a-f]{24}\.(?:png|jpg|jpeg|webp|mp3|wav|m4a)$')
+
+
+def _zip_tree(root, archive, prefix=''):
+    root = Path(root).resolve()
+    for file in sorted(root.rglob('*')):
+        if file.is_symlink():
+            raise ValueError('交付目录包含符号链接')
+        if file.is_file():
+            archive.write(file, Path(prefix) / file.relative_to(root))
+
+
+def _run_native(command, label, timeout=1800):
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError(f'{label}执行失败: {exc}') from exc
+    if result.returncode:
+        detail = (result.stderr or result.stdout).strip()[-2000:]
+        raise ValueError(f'{label}执行失败: {detail}')
+    return result
+
+
+def build_delivery_bundle(project, state, formats):
+    """Build a truthful, self-describing delivery archive using Papermorph tools."""
+    if not isinstance(formats, list) or not formats:
+        formats = ['static']
+    allowed = {'static', 'mp4', 'srt', 'scorm', 'item-bank'}
+    unknown = [item for item in formats if item not in allowed]
+    if unknown:
+        raise ValueError('不支持的交付格式: ' + ', '.join(unknown))
+    formats = list(dict.fromkeys(formats))
+    base = FLOW.require_verified(project['id'], state)
+    book = base.resolve()
+    site_root = book.parent
+    work_root = book.parent.parent
+    slug = book.name
+    delivery = Path(tempfile.mkdtemp(prefix='papermorph-delivery-'))
+    statuses = {}
+    try:
+        if 'static' in formats:
+            static = delivery / 'static-book.zip'
+            with zipfile.ZipFile(static, 'w', zipfile.ZIP_DEFLATED) as archive:
+                _zip_tree(book, archive)
+            statuses['static'] = {'status': 'ready', 'file': static.name, 'bytes': static.stat().st_size}
+
+        chapters = sorted(p.parent.name for p in book.glob('ch[0-9][0-9]/index.html'))
+        if ('mp4' in formats or 'srt' in formats) and not chapters:
+            raise ValueError('成品没有可导出的章节')
+        if 'mp4' in formats or 'srt' in formats:
+            export_dir = delivery / 'video'
+            export_dir.mkdir()
+            class QuietHandler(SimpleHTTPRequestHandler):
+                def log_message(self, *_args):
+                    pass
+            http = ThreadingHTTPServer(('127.0.0.1', 0), lambda *args, **kwargs: QuietHandler(*args, directory=str(site_root), **kwargs))
+            thread = threading.Thread(target=http.serve_forever, daemon=True)
+            thread.start()
+            try:
+                url = f'http://127.0.0.1:{http.server_port}/'
+                for chapter in chapters:
+                    _run_native(['uv', 'run', '--with', 'playwright==1.58.0', '--with', 'numpy', 'python',
+                                 str(ROOT / '.claude/skills/papermorph/scripts/export.py'), chapter,
+                                 '--url', url + slug + '/', '--out', str(export_dir), '--captions'],
+                                f'{chapter} MP4/SRT ', timeout=1800)
+            finally:
+                http.shutdown()
+                thread.join(timeout=5)
+            for chapter in chapters:
+                mp4 = export_dir / f'{chapter}.mp4'
+                srt = export_dir / f'{chapter}.srt'
+                if 'mp4' in formats and not mp4.is_file():
+                    raise ValueError(f'{chapter} MP4 未生成')
+                if 'srt' in formats and not srt.is_file():
+                    raise ValueError(f'{chapter} SRT 未生成')
+            if 'mp4' in formats:
+                statuses['mp4'] = {'status': 'ready', 'files': [f'video/{c}.mp4' for c in chapters]}
+            if 'srt' in formats:
+                statuses['srt'] = {'status': 'ready', 'files': [f'video/{c}.srt' for c in chapters]}
+
+        if 'scorm' in formats:
+            scorm_dir = delivery / 'scorm'
+            scorm_dir.mkdir()
+            _run_native([sys.executable, str(ROOT / '.claude/skills/papermorph/scripts/scorm.py'), str(book),
+                         '--version', '2004', '--title', project['title'], '--out', str(scorm_dir)], 'SCORM ', timeout=600)
+            files = sorted(scorm_dir.glob('*.zip'))
+            if not files:
+                raise ValueError('SCORM 未生成 ZIP')
+            statuses['scorm'] = {'status': 'ready', 'file': f'scorm/{files[0].name}'}
+
+        if 'item-bank' in formats:
+            banks = sorted((work_root / 'books' / slug / 'items').glob('ch*.items.json'))
+            if not banks:
+                statuses['item-bank'] = {'status': 'not_applicable', 'reason': '成品没有经过审核的 items/chNN.items.json 题库'}
+            else:
+                item_dir = delivery / 'item-bank'
+                item_dir.mkdir()
+                outputs = []
+                for bank in banks:
+                    out = item_dir / (bank.stem + '.js')
+                    _run_native([sys.executable, str(ROOT / '.claude/skills/papermorph/scripts/items.py'), str(bank), str(out)], f'{bank.name} item bank ')
+                    shutil.copy2(bank, item_dir / bank.name)
+                    outputs.append(f'item-bank/{out.name}')
+                statuses['item-bank'] = {'status': 'ready', 'files': outputs}
+
+        manifest = {'version': 1, 'projectId': project['id'], 'title': project['title'], 'slug': slug,
+                    'sourceFingerprint': state['artifact']['verification']['fingerprint'], 'formats': statuses}
+        (delivery / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
+        total = delivery / 'delivery.zip'
+        with zipfile.ZipFile(total, 'w', zipfile.ZIP_DEFLATED) as archive:
+            _zip_tree(delivery, archive)
+        return total.read_bytes(), manifest
+    finally:
+        shutil.rmtree(delivery, ignore_errors=True)
+
+
+def align_audio(audio_path, text, duration):
+    """Create Papermorph word timings through the local Whisper adapter.
+
+    Uploads are deliberately blocked when the aligner is unavailable; a full-line
+    caption is not a valid substitute for Papermorph's word-driven animation.
+    """
+    words = [word for word in re.findall(r"[\w\u4e00-\u9fff']+", text or '') if word]
+    if not words:
+        return {'dur': round(duration, 3), 'marks': {}, 'cues': [], 'words': [], 'alignment': 'aligned', 'method': 'empty'}
+    whisper = shutil.which('whisper')
+    if not whisper:
+        raise ValueError('上传音频需要本地 Whisper 逐词对齐器；请安装 whisper 后重试')
+    with tempfile.TemporaryDirectory() as temp:
+        result = subprocess.run([whisper, str(audio_path), '--model', 'tiny', '--output_format', 'json', '--output_dir', temp, '--word_timestamps', 'True'], capture_output=True, text=True, timeout=900)
+        if result.returncode:
+            raise ValueError((result.stderr or result.stdout)[-1200:])
+        report = Path(temp) / (Path(audio_path).stem + '.json')
+        if not report.is_file():
+            raise ValueError('Whisper 未返回逐词时间')
+        payload = json.loads(report.read_text())
+    aligned = []
+    for segment in payload.get('segments', []):
+        for word in segment.get('words', []):
+            if word.get('word') and word.get('start') is not None:
+                aligned.append([round(float(word['start']), 3), word['word'].strip()])
+    if not aligned:
+        raise ValueError('Whisper 未识别到可用的逐词时间')
+    return {'dur': round(duration, 3), 'marks': {}, 'cues': [[t, w] for t, w in aligned], 'words': aligned, 'alignment': 'aligned', 'method': 'whisper'}
+
+
+def build(project, destination, allow_missing_audio=False):
+    scenes = project['scenes']
+    if not scenes:
+        raise ValueError('请至少添加一个分镜')
+    dest = Path(destination)
+    (dest / 'ch01' / 'audio' / 'en').mkdir(parents=True)
+    shutil.copytree(ROOT / 'engine', dest / 'lib', dirs_exist_ok=True)
+    assets = STORE.path(project['id']).parent / 'assets'
+    (dest / 'ch01' / 'img').mkdir()
+    beats = []
+    timings = {}
+    for scene in scenes:
+        sid = scene['id']
+        if not sid.isalnum():
+            raise ValueError('无效分镜 ID')
+        image = scene.get('image', '')
+        if image:
+            source = assets / image
+            if not UPLOAD.fullmatch(image) or not source.is_file():
+                raise ValueError('缺少图片素材: ' + image)
+            shutil.copyfile(source, dest / 'ch01' / 'img' / image)
+        audio = assets / (sid + '.mp3')
+        meta = assets / (sid + '.json')
+        if scene.get('narration', '').strip() and audio.exists() and meta.exists():
+            data = json.loads(meta.read_text())
+            if data.get('text') != scene.get('narration', ''):
+                if not allow_missing_audio:
+                    raise ValueError('旁白已修改，请重新生成音频: ' + scene.get('title', sid))
+                timings[sid] = {'dur': 4, 'marks': {}, 'cues': [], 'silent': True}
+            else:
+                if data.get('timing', {}).get('alignment') != 'aligned' and not allow_missing_audio:
+                    raise ValueError('旁白尚未完成逐词对齐: ' + scene.get('title', sid))
+                shutil.copyfile(audio, dest / 'ch01' / 'audio' / 'en' / (sid + '.mp3'))
+                timings[sid] = data['timing']
+        elif scene.get('narration', '').strip() and not allow_missing_audio:
+            raise ValueError('缺少旁白音频: ' + scene.get('title', sid))
+        else:
+            timings[sid] = {'dur': 4, 'marks': {}, 'cues': [], 'silent': True}
+        beats.append({'id': sid, 'title': scene.get('title', ''), 'image': image, 'text': scene.get('visual', ''), 'motion': scene.get('motion', 'still')})
+    safe = lambda value: json.dumps(value, ensure_ascii=False).replace('<', '\\u003c')
+    (dest / 'ch01' / 'audio' / 'en' / 'timings.js').write_text('window.TIMINGS = ' + safe(timings) + ';', encoding='utf-8')
+    page = '''<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>BOOK</title><link rel="stylesheet" href="../lib/engine.css"><link rel="expect" href="#bar" blocking="render"></head><body><script src="../lib/engine.js"></script><script src="audio/en/timings.js"></script><script>const CHAPTER={number:1,title:TITLE,language:'en',film:true,lead:false}; const data=DATA; const BEATS=data.map(b=>({id:b.id,title:b.title,run:(m,D)=>{const p=panel(0); if(b.image){const g=G(p,{x:800,y:375,o:b.motion==='fade'?0:1});mk('image',{href:'img/'+b.image,x:-560,y:-325,width:1120,height:650,preserveAspectRatio:'xMidYMid meet'},g);if(b.motion==='fade')show(g,0,.7);if(b.motion==='push')tw(g,{s:1.07},0,Math.max(D,.8));} if(b.text) {const lines=b.text.match(/.{1,42}/gu)||[]; lines.slice(0,3).forEach((line,i)=>T(p,line,{x:800,y:745+i*48,size:36,anchor:'middle'}));}}})); boot();</script></body></html>'''
+    page = page.replace('BOOK', html.escape(project['title'])).replace('TITLE', safe(project['title'])).replace('DATA', safe(beats))
+    (dest / 'ch01' / 'index.html').write_text(page, encoding='utf-8')
+    (dest / 'index.html').write_text('<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=ch01/">', encoding='utf-8')
+
+
+class Handler(BaseHTTPRequestHandler):
+    def local_request(self):
+        host = self.headers.get('Host', '')
+        origin = self.headers.get('Origin')
+        allowed = (f'127.0.0.1:{self.server.server_port}', f'localhost:{self.server.server_port}')
+        return host in allowed and (not origin or origin in tuple('http://' + item for item in allowed))
+
+    def respond(self, status, data, content_type='application/json'):
+        if isinstance(data, (dict, list)):
+            data = json.dumps(data, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header('Content-Type', content_type)
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('Cache-Control', 'no-store')
+        # Sandboxed books have an opaque origin; expose only their static files.
+        if status == 200 and self.path.startswith('/generated/'):
+            self.send_header('Access-Control-Allow-Origin', '*')
+        self.end_headers()
+        self.wfile.write(data)
+
+    def body(self):
+        size = int(self.headers.get('Content-Length', 0))
+        if size < 1 or size > 40_000_000:
+            raise ValueError('请求为空或文件超过 40 MB')
+        return json.loads(self.rfile.read(size))
+
+    def do_GET(self):
+        try:
+            path = urllib.parse.urlsplit(self.path).path
+            isolated_asset = (path.startswith('/generated/') and self.headers.get('Origin') == 'null'
+                              and self.headers.get('Host') in (f'127.0.0.1:{self.server.server_port}', f'localhost:{self.server.server_port}'))
+            if not self.local_request() and not isolated_asset:
+                return self.respond(403, {'error': '无效来源'})
+            if path == '/api/projects':
+                return self.respond(200, STORE.list())
+            if path == '/api/runner':
+                return self.respond(200, FLOW.available())
+            if path.startswith('/api/workflow/'):
+                return self.respond(200, FLOW.read(path.rsplit('/', 1)[-1]))
+            if path.startswith('/api/job-log/'):
+                return self.respond(200, {'log': FLOW.log(path.rsplit('/', 1)[-1])})
+            if path.startswith('/api/assets/'):
+                assets = STORE.path(path.rsplit('/', 1)[-1]).parent / 'assets'
+                return self.respond(200, sorted(p.name for p in assets.glob('*') if p.is_file() and p.suffix in ('.png', '.jpg', '.jpeg', '.webp') and UPLOAD.fullmatch(p.name)))
+            if path.startswith('/api/status/'):
+                project = STORE.load(path.rsplit('/', 1)[-1])
+                assets = STORE.path(project['id']).parent / 'assets'
+                statuses = {}
+                for scene in project['scenes']:
+                    meta = assets / (scene['id'] + '.json')
+                    audio = assets / (scene['id'] + '.mp3')
+                    try:
+                        data = json.loads(meta.read_text()) if audio.is_file() else {}
+                        statuses[scene['id']] = data.get('text') == scene['narration'] and audio.is_file()
+                    except (OSError, ValueError):
+                        statuses[scene['id']] = False
+                return self.respond(200, statuses)
+            if path.startswith('/api/project/'):
+                return self.respond(200, STORE.load(path.rsplit('/', 1)[-1]))
+            if path.startswith('/generated/'):
+                parts = path.split('/')
+                base = FLOW.artifact(parts[2]).resolve()
+                target = (base / '/'.join(parts[3:])).resolve()
+                if not target.is_relative_to(base):
+                    raise ValueError('无效路径')
+                if target.is_dir():
+                    target /= 'index.html'
+            elif path.startswith('/asset/'):
+                parts = path.split('/')
+                if len(parts) != 4 or not UPLOAD.fullmatch(parts[3]):
+                    raise ValueError('无效素材路径')
+                target = STORE.path(parts[2]).parent / 'assets' / parts[3]
+            elif path.startswith('/preview/'):
+                parts = path.split('/')
+                project_id = parts[2]
+                base = STORE.path(project_id).parent / 'preview'
+                target = (base / '/'.join(parts[3:])).resolve()
+                if not target.is_relative_to(base.resolve()):
+                    raise ValueError('无效路径')
+                if target.is_dir():
+                    target /= 'index.html'
+            else:
+                static = {'/': 'index.html', '/index.html': 'index.html', '/studio.css': 'studio.css', '/studio.js': 'studio.js', '/workflow-ui.js': 'workflow-ui.js', '/i18n.js': 'i18n.js', '/branding/ontoscience-symbol.svg': 'branding/ontoscience-symbol.svg', '/branding/ontoscience-lockup-horizontal.svg': 'branding/ontoscience-lockup-horizontal.svg', '/branding/ontoscience-lockup-vertical.svg': 'branding/ontoscience-lockup-vertical.svg'}
+                static['/branding/ontoscience-logo.png'] = 'branding/ontoscience-logo.png'
+                static['/captions.js'] = 'captions.js'
+                asset_match = re.fullmatch(r'/assets/(visual-styles|visual-character-design|visual-continuity)/([a-z0-9-]+\.(?:svg|webp))', path)
+                if asset_match:
+                    static[path] = f'assets/{asset_match.group(1)}/{asset_match.group(2)}'
+                if path not in static:
+                    raise ValueError('未知页面')
+                target = HERE / static[path]
+                target = target.resolve()
+                if not target.is_relative_to(HERE):
+                    raise ValueError('无效路径')
+            content = target.read_bytes()
+            if path.startswith(('/generated/', '/preview/')) and target.suffix == '.html':
+                bridge = '<script>' + (HERE / 'caption-bridge.js').read_text() + '</script>'
+                content += bridge.encode('utf-8')
+            self.respond(200, content, mimetypes.guess_type(target.name)[0] or 'application/octet-stream')
+        except (ValueError, OSError, json.JSONDecodeError) as exc:
+            self.respond(404, {'error': str(exc)})
+
+    def do_POST(self):
+        try:
+            if not self.local_request() or self.headers.get('Content-Type', '').split(';')[0] != 'application/json':
+                return self.respond(403, {'error': '无效来源或内容类型'})
+            data = self.body()
+            if not isinstance(data, dict):
+                raise ValueError('请求必须是对象')
+            path = self.path
+            if path == '/api/projects':
+                return self.respond(200, STORE.create(data.get('title', '')))
+            project = STORE.load(data['projectId'])
+            if path == '/api/workflow':
+                return self.respond(200, FLOW.update(project['id'], data.get('action'), data))
+            if path == '/api/job':
+                return self.respond(200, FLOW.start(project['id'], data.get('kind'), data.get('feedback', ''), data.get('feedbackImages', [])))
+            if path == '/api/generated-export':
+                state = FLOW.read(project['id'])
+                if not state.get('artifactApproved') or state.get('job', {}).get('status') != 'succeeded':
+                    raise ValueError('请先确认当前成品')
+                requested = data.get('formats', ['static'])
+                archive, manifest = build_delivery_bundle(project, state, requested)
+                state = FLOW.read(project['id'])
+                state = set_artifact(state, 'delivery', 'ready', formats=manifest['formats'], fingerprint=manifest['sourceFingerprint'])
+                state['contract']['stage'] = 'delivery'
+                FLOW.write(project['id'], state)
+                return self.respond(200, archive, 'application/zip')
+            assets = STORE.path(project['id']).parent / 'assets'
+            assets.mkdir(exist_ok=True)
+            if path == '/api/save':
+                project = data['project']
+                if project.get('id') != data['projectId']:
+                    raise ValueError('项目 ID 不匹配')
+                STORE.save(project)
+                return self.respond(200, {'ok': True})
+            if path == '/api/upload':
+                raw = base64.b64decode(data['data'], validate=True)
+                ext = Path(data['name']).suffix.lower()
+                if ext not in ('.png', '.jpg', '.jpeg', '.webp', '.mp3', '.wav', '.m4a'):
+                    raise ValueError('不支持的文件格式')
+                if len(raw) > 25_000_000:
+                    raise ValueError('素材超过 25 MB')
+                if ext == '.png' and not raw.startswith(b'\x89PNG\r\n\x1a\n') or ext in ('.jpg', '.jpeg') and not raw.startswith(b'\xff\xd8') or ext == '.webp' and not (raw.startswith(b'RIFF') and raw[8:12] == b'WEBP'):
+                    raise ValueError('图片内容与扩展名不符')
+                name = hashlib.sha256(raw).hexdigest()[:24] + ext
+                (assets / name).write_bytes(raw)
+                return self.respond(200, {'name': name})
+            if path == '/api/upload-audio':
+                scene = next(s for s in project['scenes'] if s['id'] == data['sceneId'])
+                name = data['name']
+                if not UPLOAD.fullmatch(name) or Path(name).suffix not in ('.mp3', '.wav', '.m4a'):
+                    raise ValueError('无效音频素材')
+                source = assets / name
+                if not source.is_file():
+                    raise ValueError('音频素材不存在')
+                sid = scene['id']
+                result = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nokey=1:noprint_wrappers=1', str(source)], capture_output=True, text=True, timeout=30, check=True)
+                duration = float(result.stdout.strip())
+                if not 0 < duration <= 3600:
+                    raise ValueError('音频时长无效')
+                with tempfile.NamedTemporaryFile(dir=assets, suffix='.mp3', delete=False) as file:
+                    staged = Path(file.name)
+                try:
+                    subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', str(source), '-codec:a', 'libmp3lame', '-b:a', '96k', str(staged)], capture_output=True, timeout=120, check=True)
+                    timing = align_audio(staged, scene['narration'], duration)
+                    os.replace(staged, assets / (sid + '.mp3'))
+                    (assets / (sid + '.json')).write_text(json.dumps({'text': scene['narration'], 'timing': timing}, ensure_ascii=False))
+                finally:
+                    staged.unlink(missing_ok=True)
+                return self.respond(200, {'ok': True, 'duration': duration, 'alignment': 'aligned'})
+            if path == '/api/voice':
+                scene = next(s for s in project['scenes'] if s['id'] == data['sceneId'])
+                engine = data['engine']
+                if engine not in ('edge', 'kokoro'):
+                    raise ValueError('不支持的语音引擎')
+                if engine == 'kokoro' and data.get('language') != 'en':
+                    raise ValueError('Kokoro 的逐词时间目前仅支持英文')
+                sid = scene['id']
+                if not sid.isalnum() or not scene.get('narration', '').strip():
+                    raise ValueError('分镜 ID 或旁白无效')
+                with tempfile.TemporaryDirectory() as temp:
+                    tmp = Path(temp)
+                    spec = {'engine': engine, 'voice': data['voice'], 'rate': '+0%', 'beats': {sid: scene['narration']}}
+                    (tmp / 'narration.en.json').write_text(json.dumps(spec, ensure_ascii=False))
+                    cmd = ['uv', 'run'] + (['--python', '3.12', '--with', 'kokoro'] if engine == 'kokoro' else ['--with', 'edge-tts'])
+                    cmd += ['python', str(ROOT / '.claude/skills/papermorph/scripts/tts.py'), str(tmp / 'narration.en.json'), str(tmp / 'audio')]
+                    result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+                    if result.returncode:
+                        raise ValueError((result.stderr or result.stdout)[-2000:])
+                    cache = json.loads((tmp / 'narration.en.timings.json').read_text())[sid]
+                    timing = {k: cache[k] for k in ('dur', 'marks', 'cues')}
+                    timing['words'] = cache.get('words', [])
+                    timing['alignment'] = 'aligned'
+                    timing['method'] = engine
+                    shutil.copyfile(tmp / 'audio' / (sid + '.mp3'), assets / (sid + '.mp3'))
+                    (assets / (sid + '.json')).write_text(json.dumps({'text': scene['narration'], 'timing': timing}, ensure_ascii=False))
+                return self.respond(200, {'ok': True})
+            if path in ('/api/preview', '/api/export'):
+                with tempfile.TemporaryDirectory() as temp:
+                    dest = Path(temp) / 'book'
+                    build(project, dest, allow_missing_audio=path == '/api/preview')
+                    if path == '/api/preview':
+                        preview = STORE.path(project['id']).parent / 'preview'
+                        staged = preview.with_name('preview-new')
+                        if staged.exists():
+                            shutil.rmtree(staged)
+                        shutil.copytree(dest, staged)
+                        if preview.exists():
+                            shutil.rmtree(preview)
+                        os.replace(staged, preview)
+                        return self.respond(200, {'url': '/preview/' + project['id'] + '/ch01/'})
+                    archive = Path(temp) / 'book.zip'
+                    with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as z:
+                        for file in dest.rglob('*'):
+                            if file.is_file():
+                                z.write(file, file.relative_to(dest))
+                    return self.respond(200, archive.read_bytes(), 'application/zip')
+            raise ValueError('未知请求')
+        except (ValueError, TypeError, KeyError, StopIteration, OSError, subprocess.TimeoutExpired, subprocess.CalledProcessError, json.JSONDecodeError) as exc:
+            self.respond(400, {'error': str(exc) or '请求失败'})
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--port', type=int, default=8768)
+    args = parser.parse_args()
+    FLOW.recover_interrupted()
+    print(f'OntoScience Studio: http://127.0.0.1:{args.port}', flush=True)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    try:
+        ThreadingHTTPServer(('127.0.0.1', args.port), Handler).serve_forever()
+    finally:
+        FLOW.shutdown()
