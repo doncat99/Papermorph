@@ -129,6 +129,14 @@ Object.assign(I18N.en, {
   'visual.field.design':'Design choice','visual.field.continuity':'Continuity rule','visual.field.occlusion':'Occlusion rule','visual.field.rule':'Usage rule','visual.field.framing':'Framing','visual.field.transition':'Transition','visual.field.safeArea':'Safe area','visual.field.shot':'Shot','visual.field.name':'Name','visual.field.style':'Visual style','visual.field.sound':'Sound direction','visual.choose':'Choose one','visual.selectLayers':'Select layers and keep their order','visual.selected':'Selected','visual.projectDirection':'Current project direction','visual.style.referenceHint':'Shared style examples for all projects; these do not depict your project’s characters or scenes.','visual.style.paperCut.title':'Paper cut theatre','visual.style.paperCut.description':'Layered paper pieces, clear silhouettes and theatrical light.','visual.style.collage.title':'Layered paper collage','visual.style.collage.description':'Rich texture, torn edges and handmade paper depth.','visual.style.watercolor.title':'Soft watercolor storybook','visual.style.watercolor.description':'Transparent washes, soft brushwork and a quiet page.','visual.style.flat.title':'Bold flat shapes','visual.style.flat.description':'Large color fields, strong contours and quick readability.','visual.style.pencil.title':'Hand drawn pencil and ink','visual.style.pencil.description':'Visible linework, organic marks and sketchbook energy.'
 });
 Object.assign(I18N.zh, {
+  'visual.adjustPackage':'需要调整视觉包？',
+  'visual.reviewInstructions':'写下需要修改的内容和影响范围，系统会据此重新生成视觉包。'
+});
+Object.assign(I18N.en, {
+  'visual.adjustPackage':'Need changes to the visual package?',
+  'visual.reviewInstructions':'Describe what should change and where. The visual package will be regenerated from your notes.'
+});
+Object.assign(I18N.zh, {
   'visual.design.warm.title':'暖纸剪影','visual.design.warm.description':'像剪纸一样轮廓清楚，带暖色纸张质感。',
   'visual.design.round.title':'圆润亲和','visual.design.round.description':'圆角、柔和比例，感觉友善可爱。',
   'visual.design.geometric.title':'几何造型','visual.design.geometric.description':'用三角形、圆形和大色块组成角色。',
@@ -137,6 +145,16 @@ Object.assign(I18N.zh, {
   'visual.continuity.scale.title':'每幕保持同一造型','visual.continuity.scale.description':'身高比例、衣服颜色和服装都不变。',
   'visual.continuity.props.title':'保持轮廓和关键道具','visual.continuity.props.description':'姿势可以变，但外形和手中重要物件要接得上。',
   'visual.continuity.pose.title':'动作可变，身份不变','visual.continuity.pose.description':'可以走、坐、挥手；脸、头发和服装保持一致。'
+});
+Object.assign(I18N.zh, {
+  'visual.set.whatYouDecide':'这一步要决定什么？','visual.set.whatYouDecideCopy':'当人物和树、门或房屋重叠时，决定画面里谁在前面、谁会被挡住。先看下面这幕故事，再选最符合分镜的效果。','visual.set.scope':'每个场景单独设置，不会改动其他场景。',
+  'visual.set.sceneContext':'故事场景 · 第 {current} 幕，共 {total} 幕','visual.set.shotCue':'这幕画面要发生：','visual.set.ruleQuestion':'这幕画面里，人物和前景物件谁在前面？','visual.set.storyFit':'符合这幕分镜','visual.set.recommendation':'根据这幕分镜，建议：','visual.set.reason.behind':'人物会走到前景树后并消失。选这个效果，树就会挡住人物。','visual.set.reason.front':'分镜没有要求人物被挡住。选这个效果，人物会始终清楚可见。','visual.set.reason.cross':'分镜写了人物穿过门或绕过物件。选这个效果，只在动作发生时改变前后位置。','visual.set.reason.default':'分镜没有明确说明遮挡动作。可以先保留默认选择，之后随时调整。','visual.set.occlusion.behind.title':'人物走到前景后面','visual.set.occlusion.behind.description':'人物会被树、门框等前景物件挡住。','visual.set.occlusion.front.title':'人物始终清楚可见','visual.set.occlusion.front.description':'人物保持在所有场景物件前面，不会被挡住。','visual.set.occlusion.cross.title':'只在动作时改变前后','visual.set.occlusion.cross.description':'人物穿门或绕过物件时，才切换到前后层。',
+  'visual.set.layerTitle':'画面前后顺序（可选调整）','visual.set.layerHint':'从后到前：列表越靠下的内容越靠近观众，可能挡住上面的内容。用箭头调整；通常保持默认即可。这里只影响当前场景。',
+});
+Object.assign(I18N.en, {
+  'visual.set.whatYouDecide':'What are you deciding here?','visual.set.whatYouDecideCopy':'When a character overlaps a tree, doorway or house, choose what appears in front and what gets covered. Read the story beat below, then pick the picture that matches the storyboard.','visual.set.scope':'Each scene has its own setting. Your choice will not change other scenes.',
+  'visual.set.sceneContext':'Story scene · {current} of {total}','visual.set.shotCue':'What happens in this shot:','visual.set.ruleQuestion':'In this shot, which should appear in front: the character or the foreground object?','visual.set.storyFit':'Matches this storyboard beat','visual.set.recommendation':'Recommended for this scene:','visual.set.reason.behind':'The character disappears behind a foreground tree. Choose this to let the tree cover the character.','visual.set.reason.front':'The storyboard does not call for the character to be covered. Choose this to keep the character clearly visible.','visual.set.reason.cross':'The storyboard says the character crosses a doorway or passes an object. Choose this to change layer order only during that action.','visual.set.reason.default':'The storyboard does not specify an overlap. Keep the current default for now; you can change it later.','visual.set.occlusion.behind.title':'Character moves behind foreground objects','visual.set.occlusion.behind.description':'Trees and doorframes can cover the character.','visual.set.occlusion.front.title':'Keep the character visible','visual.set.occlusion.front.description':'The character stays in front of every set object.','visual.set.occlusion.cross.title':'Change layers only during an action','visual.set.occlusion.cross.description':'Switch front and back only when crossing a doorway or passing an object.',
+  'visual.set.layerTitle':'Front-to-back order (optional)','visual.set.layerHint':'Back to front: items lower in this list appear closer to the viewer and may cover items above. Use the arrows to adjust; the default is usually right. This affects this scene only.',
 });
 Object.assign(I18N.en, {
   'visual.design.warm.title':'Warm paper silhouette','visual.design.warm.description':'Clear cut-paper shapes with a warm handmade texture.',

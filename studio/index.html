@@ -60,14 +60,15 @@
             <div id="visual-tabs" class="visual-tabs" role="tablist" aria-label="Visual package sections"></div>
             <div id="visual-step-meta" class="visual-step-meta" role="status"></div>
             <div id="visual-content" class="package-grid"></div>
-            <div id="visual-review-panel" class="visual-review-panel">
-              <div class="visual-review-header"><div><h3 data-i18n="visual.reviewTitle">先审阅，再决定</h3><p class="help" data-i18n="visual.reviewInstructions">你可以直接改写视觉设定，或告诉 OntoScience 哪些地方需要重做。</p></div><span id="visual-review-state" class="status-badge"></span></div>
+            <details id="visual-review-panel" class="visual-review-panel">
+              <summary data-i18n="visual.adjustPackage">需要调整视觉包？</summary>
+              <div class="visual-review-header"><p class="help" data-i18n="visual.reviewInstructions">告诉 OntoScience 哪些地方需要重做。</p><span id="visual-review-state" class="status-badge"></span></div>
               <label for="visual-feedback" data-i18n="visual.feedbackLabel">修改建议</label>
               <textarea id="visual-feedback" rows="4" maxlength="10000" data-i18n-placeholder="visual.feedbackPlaceholder" placeholder="例如：小红帽始终保持在房子前景层后面；森林颜色更明亮"></textarea>
               <label for="visual-feedback-scope" data-i18n="visual.scopeLabel">建议范围</label>
               <select id="visual-feedback-scope"><option value="all" data-i18n-option="visual.scopeAll">整个视觉包</option><option value="characters" data-i18n-option="visual.scopeCharacters">角色设定</option><option value="sets" data-i18n-option="visual.scopeSets">场景与图层</option><option value="cameraRules" data-i18n-option="visual.scopeCamera">镜头规则</option><option value="sound" data-i18n-option="visual.scopeSound">声音方向</option></select>
               <div class="flow-actions"><button id="visual-request" type="button" class="quiet" data-i18n="visual.requestChanges">提交建议并重新生成</button></div>
-            </div>
+            </details>
             <div class="flow-actions visual-actions"><button id="visual-previous" type="button" class="quiet" data-i18n="visual.previous">上一步</button><button id="visual-next" type="button" class="quiet" data-i18n="visual.next">保存并继续</button><button id="visual-edit" type="button" class="quiet" data-i18n="visual.editPackage">编辑视觉包</button><button id="visual-save" type="button" class="quiet" data-i18n="visual.save">保存修改</button><button id="visual-generate" type="button" class="quiet" data-i18n="visual.generate">生成视觉包</button><button id="visual-retry" type="button" class="quiet" data-i18n="visual.retry">重试视觉包</button><button id="visual-approve" type="button" class="primary" data-i18n="visual.approve">确认视觉包，进入粗剪</button></div>
           </section>
           <section data-panel="animatic" hidden>

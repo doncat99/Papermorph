@@ -14,14 +14,14 @@ let visualTab = 'style';
 let visualDraft = null;
 let visualTabProject = null;
 let visualConfirmed = new Set();
+let visualSetIndex = 0;
 const visualTabs = [
   {key:'style', label:'visual.style'},
   {key:'characters', label:'visual.characters'},
   {key:'sets', label:'visual.sets'},
   {key:'props', label:'visual.props'},
   {key:'cameraRules', label:'visual.camera'},
-  {key:'sound', label:'visual.sound'},
-  {key:'review', label:'visual.reviewTab'}
+  {key:'sound', label:'visual.sound'}
 ];
 const VISUAL_OPTIONS = {
   style: ['Paper cut theatre','Layered paper collage','Soft watercolor storybook','Bold flat shapes','Hand drawn pencil and ink'],
@@ -38,7 +38,11 @@ const VISUAL_OPTIONS = {
     {value:'Keep silhouette and key props identical between shots',image:'assets/visual-continuity/silhouette-props.webp',title:'visual.continuity.props.title',description:'visual.continuity.props.description'},
     {value:'Allow pose changes only; preserve identity details',image:'assets/visual-continuity/pose-identity.webp',title:'visual.continuity.pose.title',description:'visual.continuity.pose.description'}
   ],
-  occlusion: ['Characters remain behind foreground props','Characters remain in front of set layers','Use explicit crossings only when the shot calls for them'],
+  occlusion: [
+    {value:'Characters remain behind foreground props',title:'visual.set.occlusion.behind.title',description:'visual.set.occlusion.behind.description',illustration:'behind'},
+    {value:'Characters remain in front of set layers',title:'visual.set.occlusion.front.title',description:'visual.set.occlusion.front.description',illustration:'front'},
+    {value:'Use explicit crossings only when the shot calls for them',title:'visual.set.occlusion.cross.title',description:'visual.set.occlusion.cross.description',illustration:'cross'}
+  ],
   rule: ['Use only props required by the approved scene','Keep prop position and handedness between adjacent shots','Introduce props only on a narration beat'],
   framing: ['Wide establishing shot','Medium wide by default','Medium character shot','Close-up for emotion','Overhead table view'],
   transition: ['Cut only on a narration beat','Gentle dissolve between scenes','Match cut on a repeated action','Hold the frame until the sentence ends'],
@@ -68,15 +72,19 @@ function visualChoiceControl(value, key, field, multiple=false) {
   } else {
     const group=`visual-${field}-${Math.random().toString(36).slice(2)}`;
     const choices=key==='style' ? STYLE_OPTIONS : visualChoices(key,value).map(option=>typeof option==='string'?{value:option}:option);
-    const selectedValue=key==='style' && !STYLE_OPTIONS.some(option=>option.value===value) ? STYLE_OPTIONS[0].value : value;
+      let selectedValue=key==='style' && !STYLE_OPTIONS.some(option=>option.value===value) ? STYLE_OPTIONS[0].value : value;
+      if(key==='occlusion' && !choices.some(option=>option.value===value)) {
+        const current=String(value||'').toLowerCase();
+        selectedValue=current.includes('behind foreground') ? choices[0]?.value : current.includes('in front') ? choices[1]?.value : current.includes('cross') ? choices[2]?.value : '';
+      }
     choices.forEach((option,index)=>{
       const label=document.createElement('label'); label.className='visual-choice-check visual-choice-radio';
       const input=document.createElement('input'); input.type='radio'; input.name=group; input.value=option.value; input.checked=option.value===selectedValue; input.dataset.visualField=field; input.dataset.visualChoice='true';
-      const hasImage=Boolean(key==='style'||option.image);
+      const hasImage=Boolean(key==='style'||option.image||option.illustration);
       if(hasImage) {
         label.classList.add('visual-choice-card');
-        const image=document.createElement('img'); image.src=option.image; image.alt=t(option.title); image.loading='lazy'; image.onerror=()=>{image.hidden=true; label.classList.add('no-image');};
-        label.append(image);
+        if(option.illustration) label.append(visualOverlapIllustration(option.illustration));
+        else { const image=document.createElement('img'); image.src=option.image; image.alt=t(option.title); image.loading='lazy'; image.onerror=()=>{image.hidden=true; label.classList.add('no-image');}; label.append(image); }
       }
       if(hasImage) {
         const copy=document.createElement('span'); copy.className='visual-choice-copy';
@@ -92,6 +100,15 @@ function visualChoiceControl(value, key, field, multiple=false) {
     });
   }
   return wrap;
+}
+function visualOverlapIllustration(mode) {
+  const art=document.createElement('span'); art.className=`set-overlap-art ${mode}`; art.setAttribute('aria-hidden','true');
+  const sky=document.createElement('i'); sky.className='art-sky';
+  const house=document.createElement('i'); house.className='art-house';
+  const person=document.createElement('i'); person.className='art-person';
+  const tree=document.createElement('i'); tree.className='art-tree';
+  const ground=document.createElement('i'); ground.className='art-ground';
+  art.append(sky,house,person,tree,ground); return art;
 }
 const intakeFields = {source:'source-text', audience:'flow-audience', direction:'flow-direction', tier:'flow-tier', language:'flow-language', engine:'flow-engine', voice:'flow-voice', pacing:'flow-pacing', cast:'flow-cast', music:'flow-music', interaction:'flow-interaction'};
 const jobLabels = {running:'job.running', succeeded:'job.succeeded', failed:'job.failed', interrupted:'job.interrupted', cancelled:'job.cancelled'};
@@ -214,25 +231,112 @@ function renderSelectedVisualChoice(target, key, value) {
     copy.append(source);
   }
 }
-function renderVisualCollection(value, kind) {
+function visualSceneContext(item, index) {
+  const chapters=workflow?.plan?.chapters||[];
+  const name=String(item?.name||item?.shot||'').toLowerCase();
+  const byTitle=name ? chapters.find(chapter=>String(chapter.title||'').toLowerCase()===name || String(chapter.title||'').toLowerCase().includes(name) || name.includes(String(chapter.title||'').toLowerCase())) : null;
+  return byTitle || chapters[index] || null;
+}
+function sceneActionCue(chapter,item) {
+  const source=String(chapter?.visual||item?.description||'').replace(/\s+/g,' ').trim();
+  if(!source) return '';
+  const sentences=source.match(/[^.!?。！？]+[.!?。！？]?/g)||[source];
+  const cue=sentences.find(sentence=>/behind|in front|foreground|overlap|overlapping|enter(?:s|ing)? (?:the )?(?:door|house|room)|walk(?:s|ing)? (?:behind|through|past)|disappear(?:s|ing)? behind|挡住|遮挡|走进|穿过|躲到|消失在/i.test(sentence));
+  return (cue||'').trim();
+}
+function sceneOcclusionFit(chapter,item) {
+  const source=`${chapter?.visual||''} ${chapter?.narration||''} ${item?.description||''}`.toLowerCase();
+  if(/disappear\w* behind|go\w* behind|walk\w* behind|behind (?:a |the )?(?:tree|door|house|foreground)|behind foreground|躲到|消失在.*后|走到.*后面/.test(source)) return 'behind';
+  if(/stay\w* in front|clearly visible|never (?:be )?covered|始终.*前|保持.*可见/.test(source)) return 'front';
+  if(/enter\w* (?:a |the )?(?:door|house|room)|cross\w* (?:the )?(?:door|threshold|layer)|move\w* through|walk\w* past|走进|穿过|绕过/.test(source)) return 'cross';
+  return '';
+}
+function renderVisualSceneContext(item,index) {
+  const chapter=visualSceneContext(item,index);
+  const aside=document.createElement('aside'); aside.className='visual-scene-context';
+  const eyebrow=document.createElement('span'); eyebrow.className='visual-context-eyebrow'; eyebrow.textContent=t('visual.set.sceneContext',{current:index+1,total:(visualDraft||artifactStatus('visualPackage').package||{}).sets?.length||1});
+  const title=document.createElement('strong'); title.textContent=chapter?.title || item?.name || item?.shot || `${t('visual.set.scene')} ${index+1}`;
+  const narration=document.createElement('p'); narration.className='visual-scene-narration'; narration.textContent=chapter?.narration || t('visual.set.noSceneContext');
+  aside.append(eyebrow,title,narration);
+  const cue=sceneActionCue(chapter,item);
+  if(cue){const visual=document.createElement('div');visual.className='visual-scene-action';const label=document.createElement('span');label.textContent=t('visual.set.shotCue');const copy=document.createElement('strong');copy.textContent=cue;visual.append(label,copy);aside.append(visual);}
+  return aside;
+}
+function readableLayer(layer) {
+  const key=String(layer||'').toLowerCase().replace(/\s+/g,'-');
+  const title=t(`visual.layer.${key}.title`); const description=t(`visual.layer.${key}.description`);
+  return {title:title===`visual.layer.${key}.title`?String(layer):title,description:description===`visual.layer.${key}.description`?'':description};
+}
+function refreshLayerEditor(list) {
+  [...list.children].forEach((step,index)=>{
+    step.querySelector('.layer-index').textContent=String(index+1);
+    const up=step.querySelector('[data-layer-move="up"]'), down=step.querySelector('[data-layer-move="down"]');
+    if(up) up.disabled=index===0; if(down) down.disabled=index===list.children.length-1;
+  });
+}
+function renderLayerEditor(layers, editable=false) {
+  const list=document.createElement('ol'); list.className='layer-sequence'+(editable?' editable':'');
+  const source=Array.isArray(layers)&&layers.length?layers:LAYER_OPTIONS;
+  source.forEach((layer,index)=>{
+    const step=document.createElement('li'); step.className='layer-step';
+    const number=document.createElement('span'); number.className='layer-index'; number.textContent=String(index+1);
+    const copy=document.createElement('span'); copy.className='layer-copy';
+    const info=readableLayer(layer); const label=document.createElement('strong'); label.textContent=info.title; copy.append(label);
+    if(info.description){const desc=document.createElement('small'); desc.textContent=info.description; copy.append(desc);}
+    step.append(number,copy);
+    if(editable){
+      const hidden=document.createElement('input'); hidden.type='hidden'; hidden.value=layer; hidden.dataset.visualField='layers'; step.append(hidden);
+      const actions=document.createElement('span'); actions.className='layer-actions';
+      [['up','↑'],['down','↓']].forEach(([direction,glyph])=>{const button=document.createElement('button');button.type='button';button.className='layer-move';button.dataset.layerMove=direction;button.setAttribute('aria-label',t(`visual.layer.move${direction==='up'?'Up':'Down'}`));button.textContent=glyph;button.onclick=()=>{const sibling=direction==='up'?step.previousElementSibling:step.nextElementSibling;if(!sibling)return;list.insertBefore(direction==='up'?step:sibling,direction==='up'?sibling:step);refreshLayerEditor(list);};actions.append(button);});
+      step.append(actions);
+    }
+    list.append(step);
+  });
+  refreshLayerEditor(list); return list;
+}
+function renderVisualCollection(value, kind, editable=false) {
   const wrapper=document.createElement('div'); wrapper.className='visual-card-grid';
   const items=Array.isArray(value) ? value : value && typeof value==='object' ? [value] : [];
-  items.forEach((item,index)=>{
+  const visibleItems=editable&&kind==='sets'&&items.length ? [items[Math.min(visualSetIndex,items.length-1)]] : items;
+  const offset=editable&&kind==='sets' ? Math.min(visualSetIndex,Math.max(0,items.length-1)) : 0;
+  visibleItems.forEach((item,index)=>{
+    const actualIndex=index+offset;
     if(typeof item !== 'object' || item === null){wrapper.append(visualItem(`${t(`visual.${kind}`)} ${index+1}`, [['visual.value',item]]));return;}
-    const title=item.name || item.shot || item.id || `${t(`visual.${kind}`)} ${index+1}`;
-    const fields=Object.entries(item).filter(([key])=>!['name','shot','id','layers'].includes(key)).map(([key,val])=>[visualFieldLabel(key),val]);
+    if(editable&&kind==='sets') wrapper.append(renderVisualSceneContext(item,actualIndex));
+    const title=item.name || item.shot || item.id || `${t(`visual.${kind}`)} ${actualIndex+1}`;
+    const fields=Object.entries(item).filter(([key])=>!['name','shot','id','layers',...(editable&&kind==='sets'?['occlusion']:[])].includes(key)).map(([key,val])=>[visualFieldLabel(key),val]);
     const card=visualItem(title,fields);
     card.querySelectorAll('.visual-field dd').forEach((detail, fieldIndex)=>{ const key=Object.keys(item).filter(key=>!['name','shot','id','layers'].includes(key))[fieldIndex]; detail.dataset.visualKey=key; });
     if(kind==='characters') card.querySelectorAll('.visual-field dd').forEach(detail=>{
       const key=detail.dataset.visualKey;
       if(key==='design'||key==='continuity') renderSelectedVisualChoice(detail,key,item[key]);
     });
-    if(Array.isArray(item.layers)){
-      const layerLabel=document.createElement('div'); layerLabel.className='visual-field-label'; layerLabel.textContent=t('visual.layers');
-      const sequence=document.createElement('ol'); sequence.className='layer-sequence';
-      item.layers.forEach((layer,layerIndex)=>{const step=document.createElement('li');step.className='layer-step';const number=document.createElement('span');number.className='layer-index';number.textContent=String(layerIndex+1);const label=document.createElement('span');label.textContent=readableText(layer);step.append(number,label);sequence.append(step);});
-      card.append(layerLabel,sequence);
+    if(editable&&kind==='sets') {
+      card.classList.add('visual-set-editor');
+      card.querySelector('h4')?.remove();
+      card.querySelector('.visual-muted')?.remove();
+      const fit=sceneOcclusionFit(visualSceneContext(item,actualIndex),item);
+      const recommendation=document.createElement('div');recommendation.className='visual-set-recommendation';
+      const label=document.createElement('span');label.textContent=t('visual.set.recommendation');
+      const reason=document.createElement('strong');reason.textContent=t(`visual.set.reason.${fit||'default'}`);
+      recommendation.append(label,reason);card.append(recommendation);
+      const field=document.createElement('div');field.className='visual-field visual-set-choice-field';
+      const question=document.createElement('div');question.className='visual-field-label';question.textContent=t('visual.set.ruleQuestion');
+      const control=visualChoiceControl(typeof item.occlusion==='string'?item.occlusion:'','occlusion','occlusion');
+      field.append(question,control);card.append(field);
+      if(fit){const option=control.querySelector(`input[value*="${fit==='behind'?'behind':fit==='front'?'in front':'cross'}"]`)?.closest('label');if(option){const badge=document.createElement('span');badge.className='visual-fit-badge';badge.textContent=t('visual.set.storyFit');option.querySelector('.visual-choice-copy')?.append(badge);}}
+      card.dataset.visualKind=kind;card.dataset.visualIndex=String(actualIndex);
     }
+    if(editable&&kind==='sets'){
+      const details=document.createElement('details');details.className='visual-layer-details';
+      const summary=document.createElement('summary');summary.textContent=t('visual.set.layerTitle');
+      const hint=document.createElement('small');hint.className='layer-order-hint';hint.textContent=t('visual.set.layerHint');
+      details.append(summary,hint,renderLayerEditor(item.layers,true));card.append(details);
+    } else if(Array.isArray(item.layers)){
+      const layerLabel=document.createElement('div'); layerLabel.className='visual-field-label'; layerLabel.textContent=t('visual.layers');
+      card.append(layerLabel,renderLayerEditor(item.layers,editable));
+    }
+    if(editable&&kind==='sets') card.dataset.visualIndex=String(actualIndex);
     wrapper.append(card);
   });
   if(!items.length){const empty=document.createElement('p');empty.className='visual-muted';empty.textContent=t(`visual.${kind}Missing`);wrapper.append(empty);}
@@ -243,6 +347,13 @@ function renderVisualSection(title, value, kind, editable=false) {
   const heading=document.createElement('h3'); heading.textContent=title; card.append(heading);
   if(kind==='style') {
     const hint=document.createElement('p'); hint.className='help'; hint.textContent=t('visual.style.referenceHint'); card.append(hint);
+  }
+  if(kind==='sets' && editable) {
+    const guide=document.createElement('aside');guide.className='visual-set-guide';
+    const title=document.createElement('strong');title.textContent=t('visual.set.whatYouDecide');
+    const copy=document.createElement('p');copy.textContent=t('visual.set.whatYouDecideCopy');
+    const scope=document.createElement('small');scope.textContent=t('visual.set.scope');
+    guide.append(title,copy,scope);card.append(guide);
   }
   if(editable && (kind==='style' || kind==='sound')) {
     const field=document.createElement('div'); field.className='visual-selection-field';
@@ -265,25 +376,34 @@ function renderVisualSection(title, value, kind, editable=false) {
       card.append(selected);
     } else { const copy=document.createElement('p'); copy.className='visual-copy'; copy.textContent=readableText(value,t('stage.notGenerated')); card.append(copy); }
   }
-  else if(kind==='cameraRules') card.append(renderVisualCollection(value,'camera'));
-  else card.append(renderVisualCollection(value,kind));
+  else if(kind==='cameraRules') card.append(renderVisualCollection(value,'camera',editable));
+  else {
+    if(editable&&kind==='sets'&&Array.isArray(value)&&value.length>1){
+      const selector=document.createElement('div'); selector.className='visual-scene-selector';
+      value.forEach((item,index)=>{const active=index===Math.min(visualSetIndex,value.length-1);const button=document.createElement('button');button.type='button';button.className='visual-scene-tab'+(active?' active':'');button.setAttribute('aria-current',active?'step':'false');button.setAttribute('aria-pressed',String(active));button.textContent=`${String(index+1).padStart(2,'0')} · ${item.name||item.shot||t('visual.set.scene')+' '+(index+1)}`;button.onclick=()=>{const scroller=document.scrollingElement;const pageY=scroller?.scrollTop||0;const previousSelector=$('visual-content').querySelector('.visual-scene-selector');const horizontalPosition=previousSelector?.scrollLeft||0;visualDraft=collectVisualPackage();visualSetIndex=index;renderWorkflow();requestAnimationFrame(()=>requestAnimationFrame(()=>{const nextSelector=$('visual-content').querySelector('.visual-scene-selector');const selected=nextSelector?.querySelector('.visual-scene-tab.active');if(nextSelector&&selected){nextSelector.scrollLeft=horizontalPosition;const selectorRect=nextSelector.getBoundingClientRect();const selectedRect=selected.getBoundingClientRect();if(selectedRect.left<selectorRect.left+4)nextSelector.scrollLeft-=selectorRect.left+4-selectedRect.left;else if(selectedRect.right>selectorRect.right-4)nextSelector.scrollLeft+=selectedRect.right-(selectorRect.right-4);selected.focus({preventScroll:true});}if(scroller)scroller.scrollTop=pageY;}));};selector.append(button);});
+      card.append(selector);
+    }
+    card.append(renderVisualCollection(value,kind,editable));
+  }
   if(editable && kind!=='style' && kind!=='sound') {
     const sourceItems=Array.isArray(value)?value:[];
     card.querySelectorAll('.visual-item').forEach((item,index)=>{
-      const original=sourceItems[index]||{};
-      item.dataset.visualKind=kind; item.dataset.visualIndex=String(index);
+      const visualIndex=item.dataset.visualIndex==null?index:Number(item.dataset.visualIndex);
+      const original=sourceItems[visualIndex]||{};
+      item.dataset.visualKind=kind; item.dataset.visualIndex=String(visualIndex);
       item.querySelectorAll('.visual-field dd').forEach(dd=>{
         const key=dd.dataset.visualKey;
         const controlKey=kind==='characters'&&key==='design'?'design':key;
         if(!VISUAL_OPTIONS[controlKey]) return;
         const control=visualChoiceControl(typeof original[key]==='string'?original[key]:'',controlKey,key);
         dd.replaceWith(control);
+        if(kind==='sets'&&key==='occlusion') {
+          const field=control.closest('.visual-field');
+          const label=field?.querySelector('dt'); if(label) label.textContent=t('visual.set.ruleQuestion');
+          const fit=sceneOcclusionFit(visualSceneContext(original,Number(item.dataset.visualIndex)),original);
+          if(fit){const option=control.querySelector(`input[value*="${fit==='behind'?'behind':fit==='front'?'in front':'cross'}"]`)?.closest('label');if(option){const badge=document.createElement('span');badge.className='visual-fit-badge';badge.textContent=t('visual.set.storyFit');option.querySelector('.visual-choice-copy')?.append(badge);}}
+        }
       });
-      const layers=item.querySelector('.layer-sequence');
-      if(layers) {
-        const control=visualChoiceControl(Array.isArray(original.layers)?original.layers:LAYER_OPTIONS,'layers','layers',true);
-        layers.replaceWith(control);
-      }
     });
   }
   return card;
@@ -297,7 +417,8 @@ function artifactStatus(name) { return workflow?.contract?.artifacts?.[name] || 
 function renderVisualStage(running) {
   const artifact=artifactStatus('visualPackage'), state=$('visual-state'), content=$('visual-content');
   content.replaceChildren();
-  if(project?.id && visualTabProject!==project.id){visualTabProject=project.id;visualTab=localStorage.getItem(`ontoscience-visual-tab:${project.id}`)||'style';}
+  if(project?.id && visualTabProject!==project.id){visualTabProject=project.id;visualTab=localStorage.getItem(`ontoscience-visual-tab:${project.id}`)||'style';visualSetIndex=0;}
+  if(!visualTabs.some(tab=>tab.key===visualTab)) visualTab=visualTabs[visualTabs.length-1].key;
   const packageData=artifact.package;
   if(running && ['visual','plan'].includes(workflow.job?.kind)){ state.textContent=t('visual.running'); state.className='stage-state loading'; }
   else if(running){ state.textContent=t('visual.otherJob'); state.className='stage-state'; }
@@ -318,18 +439,13 @@ function renderVisualStage(running) {
   });
   const currentIndex=visualTabs.findIndex(tab=>tab.key===visualTab);
   $('visual-step-meta').textContent=t('visual.step',{current:currentIndex+1,total:visualTabs.length,title:t(visualTabs[currentIndex].label)});
-  if(visualTab==='review') {
-    $('visual-review-panel').hidden=visualEditMode||!packageData;
-  } else {
-    const tab=visualTabs[currentIndex];
-    const value=tab.key==='style' ? (values.style || fallback) : tab.key==='sound' ? (values.sound || workflow.intake?.music) : values[tab.key];
-    content.append(renderVisualSection(t(tab.label), value, tab.key, editable));
-    $('visual-review-panel').hidden=true;
-  }
+  const tab=visualTabs[currentIndex];
+  const value=tab.key==='style' ? (values.style || fallback) : tab.key==='sound' ? (values.sound || workflow.intake?.music) : values[tab.key];
+  content.append(renderVisualSection(t(tab.label), value, tab.key, editable));
   // A restored project can already contain an approved package while its
   // explicit stage still says visual. Keep the CTA usable so the user can
   // advance the workflow; the server handles this action idempotently.
-  $('visual-approve').disabled=running||busy||visualEditMode||visualTab!=='review'||!['ready','approved'].includes(artifact.status);
+  $('visual-approve').disabled=running||busy||visualEditMode||!['ready','approved'].includes(artifact.status);
   $('visual-edit').disabled=running||busy||!packageData;
   $('visual-generate').disabled=running||busy||!workflow.planApproved;
   $('visual-retry').hidden=!['failed','interrupted','cancelled'].includes(workflow.job?.status) && artifact.status!=='failed';
@@ -340,15 +456,15 @@ function renderVisualStage(running) {
   $('visual-edit').textContent=t(visualEditMode?'visual.cancelEdit':'visual.editPackage');
   $('visual-save').hidden=!visualEditMode;
   $('visual-previous').hidden=currentIndex<=0;
-  $('visual-next').hidden=visualTab==='review';
+  $('visual-next').hidden=currentIndex===visualTabs.length-1;
   $('visual-next').disabled=running||busy||!packageData;
   $('visual-next').textContent=t(visualEditMode?'visual.saveAndContinue':'visual.confirmAndContinue');
-  $('visual-review-panel').hidden=visualTab!=='review'||visualEditMode||!packageData;
+  $('visual-review-panel').hidden=visualEditMode||!packageData;
   $('visual-review-state').textContent=artifact.reviewStatus==='changes_requested'?t('visual.changesRequested'):t('visual.reviewPending');
 }
 
 function collectVisualPackage() {
-  const current=structuredClone(artifactStatus('visualPackage').package||{});
+  const current=structuredClone(visualDraft || artifactStatus('visualPackage').package||{});
   document.querySelectorAll('[data-visual-path]').forEach(input=>{
     if((input.type==='radio'||input.type==='checkbox')&&!input.checked)return;
     current[input.dataset.visualPath]=input.value.trim();
@@ -361,7 +477,7 @@ function collectVisualPackage() {
         if(input.type==='checkbox') {
           const checked=[...item.querySelectorAll('[data-visual-field="layers"]:checked')].map(el=>el.value);
           target.layers=checked;
-        }
+        } else if(input.type==='hidden') target.layers=[...item.querySelectorAll('[data-visual-field="layers"]')].map(el=>el.value);
       } else if(input.type==='radio') {
         if(input.checked) target[field]=input.value.trim();
       } else if(input.type!=='checkbox') target[field]=input.value.trim();
