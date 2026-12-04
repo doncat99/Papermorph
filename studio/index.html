@@ -116,7 +116,7 @@
             <div class="flow-actions"><button id="delivery-review" type="button" class="quiet" data-i18n="delivery.review">返回导演审查</button><button id="delivery-export-action" type="button" class="primary" data-i18n="delivery.export">导出交付包</button></div>
           </section>
         </div>
-        <aside class="flow-context"><h2 data-i18n="context.title">制作状态</h2><dl><dt data-i18n="context.project">当前项目</dt><dd id="context-title"></dd><dt data-i18n="context.runner">执行环境</dt><dd id="runner-state" data-i18n="context.checking">正在检查…</dd><dt data-i18n="context.job">当前任务</dt><dd id="context-status"></dd><dt data-i18n="context.approval">审阅状态</dt><dd id="context-approval"></dd></dl><details id="job-details"><summary data-i18n="context.log">执行记录</summary><pre id="job-log">暂无任务记录</pre></details></aside>
+        <aside class="flow-context"><h2 data-i18n="context.title">制作状态</h2><dl><dt data-i18n="context.project">当前项目</dt><dd id="context-title"></dd><dt data-i18n="context.runner">执行环境</dt><dd id="runner-state" data-i18n="context.checking">正在检查…</dd><dt data-i18n="context.job">当前任务</dt><dd id="context-status"></dd><dt data-i18n="context.approval">审阅状态</dt><dd id="context-approval"></dd></dl><div id="context-activity" class="context-activity" role="status" aria-live="polite"></div><p id="context-error" class="context-error" role="alert" hidden></p><details id="job-details"><summary data-i18n="context.log">执行记录</summary><pre id="job-log">暂无任务记录</pre></details></aside>
       </div>
     </main>
     <div id="editor-toolbar" class="editor-toolbar" hidden><button id="back-pipeline" type="button" class="quiet" data-i18n="action.backToFlow">返回制作流程</button><span data-i18n="action.refine">分镜精修</span></div>

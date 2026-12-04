@@ -91,6 +91,7 @@ async function openProject(id) {
   setDirty(false); render(); $('player').hidden=true; $('preview-empty').hidden=false;
   await refreshProjects();
   if (!localStorage.getItem('papermorph-studio-tour-v2')) startTour();
+  maybePrepareStoryCharacterDesigns();
 }
 async function save() {
   if (!project || !dirty) return;

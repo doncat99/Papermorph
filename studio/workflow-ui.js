@@ -16,6 +16,7 @@ let visualDraft = null;
 let visualTabProject = null;
 let visualConfirmed = new Set();
 let visualSetIndex = 0;
+let castGeneratingCharacter = '';
 let animaticEngineChoice = '';
 let animaticEngineProject = null;
 let animaticReplaceAll = false;
@@ -27,6 +28,7 @@ const visualTabs = [
   {key:'cameraRules', label:'visual.camera'},
   {key:'sound', label:'visual.sound'}
 ];
+function tabsForVisualStage() { return workflow?.intake?.tier==='picture' ? visualTabs.filter(tab=>tab.key!=='characters') : visualTabs; }
 const VISUAL_OPTIONS = {
   style: ['Paper cut theatre','Layered paper collage','Soft watercolor storybook','Bold flat shapes','Hand drawn pencil and ink'],
   sound: [
@@ -155,6 +157,8 @@ const jobLabels = {running:'job.running', succeeded:'job.succeeded', failed:'job
 function defaultStage() {
   const job=workflow?.job||{};
   const activeJob=['running','failed','interrupted','cancelled'].includes(job.status);
+  if(job.returnStage==='cast'&&job.kind==='visual') return 'cast';
+  if(job.kind==='cast-designs') return 'cast';
   if(activeJob&&job.kind==='cast') return 'cast';
   if(activeJob&&job.kind==='plan') return 'plan';
   if(activeJob&&job.kind==='visual') return 'visual';
@@ -164,7 +168,7 @@ function defaultStage() {
   if(contractStage==='review') return 'review';
   if(contractStage==='production') return 'production';
   if(contractStage==='animatic') return 'animatic';
-  if(contractStage==='visual') return workflow?.planApproved&&artifactStatus('visualPackage').status==='missing'?'cast':'visual';
+  if(contractStage==='visual') return workflow?.planApproved&&workflow.intake?.tier==='picture'&&artifactStatus('visualPackage').status!=='approved'?'cast':'visual';
   if(contractStage==='story') return workflow?.planApproved?'cast':'plan';
   if(workflow?.artifact && job.kind!=='plan') return 'review';
   return workflow?.plan?'plan':'intake';
@@ -207,13 +211,14 @@ function renderPlan(running) {
   $('retry-plan').textContent=t($('plan-feedback').value.trim()?'plan.revise':'action.regenerate');
 }
 function renderCast(running) {
-  const root=$('cast-content');
-  const version=()=>JSON.stringify(planDraft?.characters)+JSON.stringify(planDraft?.chapters?.map(chapter=>[chapter.title,chapter.visual]));
+  const root=$('cast-content'), visual=artifactStatus('visualPackage');
+  const version=()=>JSON.stringify([planDraft?.characters,planDraft?.chapters?.map(chapter=>[chapter.title,chapter.visual]),visual.status,visual.error,visual.package,workflow?.job?.status,workflow?.job?.kind,workflow?.job?.error,workflow?.artifact?.jobId]);
   if(root.dataset.version===version())return;
-  root.dataset.version=version();
-  root.replaceChildren();
+  root.dataset.version=version();root.replaceChildren();
   if(!planDraft){const empty=document.createElement('p');empty.className='flow-empty';empty.textContent=t('plan.empty');root.append(empty);return;}
   planDraft.characters ||= [];
+  const designCharacters=visual.package?.characters||[];
+  const designPackageReady=castDesignPackageReady();
   const field=(parent,label,value,change,rows=2)=>{const el=document.createElement('label'),input=document.createElement('textarea');el.textContent=t(label);input.value=value||'';input.rows=rows;input.maxLength=20000;input.disabled=running||busy;input.oninput=()=>{change(input.value);root.dataset.version=version();updatePlanDraft();};el.append(input);parent.append(el);};
   const cast=document.createElement('section');cast.className='plan-cast';
   const heading=document.createElement('div');heading.className='plan-section-head';
@@ -225,13 +230,72 @@ function renderCast(running) {
     const recover=document.createElement('button');recover.type='button';recover.className='quiet';recover.textContent=t('cast.recover');recover.disabled=running||busy||!workflow.plan;
     recover.onclick=()=>flowWork(async()=>{await savePlan();await startJob('cast');});repair.append(message,recover);cast.append(repair);
   }
+  const designs=designPackageReady?designCharacters:[];
+  const productionState=workflow.artifact&&!workflow.artifactStale?t('cast.productionDone'):['produce','revise','continue'].includes(workflow.job?.kind)&&workflow.job.status==='running'?t('cast.productionRunning'):t('cast.productionWaiting');
+  if(designPackageReady&&visual.recovery==='story_cast'){
+    const recovered=document.createElement('aside');recovered.className='cast-design-setup';recovered.setAttribute('role','status');
+    const message=document.createElement('p');message.textContent=t('cast.designPackageRecovered');recovered.append(message);cast.append(recovered);
+  }
+  if(workflow.intake?.tier==='picture'&&!designPackageReady){
+    const setup=document.createElement('aside');setup.className='cast-design-setup';setup.setAttribute('role',visual.status==='failed'?'alert':'status');
+    const designJob=workflow.job?.kind==='cast-designs';
+    const designRunning=running&&designJob;
+    const designFailed=designJob&&['failed','interrupted','cancelled'].includes(workflow.job?.status);
+    const message=document.createElement('p');
+    message.textContent=designFailed?(workflow.job?.failureCode==='upstream_error'?t('cast.designSetupUpstreamFailed'):t('cast.designSetupFailed')):designRunning?t('cast.designSetupRunning'):visual.package?t('cast.designSetupOutOfSync'):t('cast.designSetupNeeded');
+    setup.append(message);
+    const progress=workflow.visualGeneration||{};
+    if(designRunning){
+      const line=document.createElement('p');line.className='cast-design-progress';
+      const completed=Number(progress.completed||workflow.job?.progress?.completed||0),total=Number(progress.total||workflow.job?.progress?.total||planDraft.characters.length);
+      const name=progress.currentCharacter||workflow.job?.progress?.character||'';
+      line.textContent=t('cast.designProgress',{completed,total,name});setup.append(line);
+      const bar=document.createElement('progress');bar.max=Math.max(1,total);bar.value=Math.min(completed,total);bar.setAttribute('aria-label',t('cast.designProgressLabel'));setup.append(bar);
+    } else if(designFailed&&workflow.job?.error){
+      const detail=document.createElement('details');detail.className='cast-design-error-details';const summary=document.createElement('summary');summary.textContent=t('cast.designErrorDetails');const text=document.createElement('p');text.textContent=workflow.job.error;detail.append(summary,text);setup.append(detail);
+    }
+    if(designFailed){const retry=document.createElement('button');retry.type='button';retry.className='button secondary';retry.textContent=t('cast.retryDesignSetup');retry.disabled=busy||running;retry.dataset.retryCastDesigns='true';setup.append(retry);}
+    cast.append(setup);
+  }
   planDraft.characters.forEach((character,index)=>{
-    const card=document.createElement('article');card.className='plan-character';
+    const design=designs.find(item=>item.name===character.name)||{};
+    const card=document.createElement('article');card.className='plan-character cast-character-card';card.dataset.characterName=character.name;
     const head=document.createElement('div');head.className='plan-chapter-head';
-    const name=document.createElement('h4');name.textContent=`${t('plan.character')} ${index+1}`;
-    head.append(name);card.append(head);
-    const identity=document.createElement('p');identity.className='plan-character-identity';identity.textContent=`${character.name} · ${character.role}`;card.append(identity);
+    const name=document.createElement('h4');name.textContent=`${index+1}. ${character.name}`;
+    const badges=document.createElement('div');badges.className='cast-status-group';
+    const status=document.createElement('span');status.className=`cast-status cast-status-${design.designStatus||'pending'}`;status.textContent=t(`cast.designStatus.${design.designStatus||'pending'}`);
+    const production=document.createElement('span');production.className='cast-status cast-production-status';production.textContent=productionState;badges.append(status,production);head.append(name,badges);card.append(head);
+    const role=document.createElement('p');role.className='plan-character-identity';role.textContent=character.role;card.append(role);
     const cues=document.createElement('p');cues.className='help';cues.textContent=character.visualCues||'';card.append(cues);
+    if(workflow.intake?.tier==='picture'){
+      if(design.name){
+        const details=document.createElement('dl');details.className='cast-design-details';
+        for(const [label,key] of [['cast.designDirection','design'],['cast.appearance','appearance'],['cast.frontView','frontView'],['cast.sideView','sideView'],['cast.palette','palette'],['cast.costume','costume']]){if(!design[key])continue;const row=document.createElement('div'),dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=t(label);dd.textContent=design[key];row.append(dt,dd);details.append(row);}
+        card.append(details);
+      }
+      const typeTitle=document.createElement('strong');typeTitle.className='cast-control-label';typeTitle.textContent=t('visual.puppetTypes');card.append(typeTitle);
+      const typeGrid=document.createElement('div');typeGrid.className='puppet-type-grid cast-puppet-type-grid';
+      for(const type of ['figurePuppet','kidPuppet','beast','bitmap','lifted']){
+        const option=document.createElement('label');option.className='puppet-type-option'+((design.puppetType||'figurePuppet')===type?' selected':'');
+        const radio=document.createElement('input');radio.type='radio';radio.name=`cast-puppet-${index}`;radio.value=type;radio.checked=(design.puppetType||'figurePuppet')===type;radio.disabled=running||busy||!designPackageReady;radio.dataset.castPuppet=type;
+        const mark=document.createElement('span');mark.className=`puppet-type-mark ${type}`;mark.setAttribute('aria-hidden','true');
+        const copy=document.createElement('span');copy.className='puppet-type-copy';const typeName=document.createElement('strong'),description=document.createElement('small');typeName.textContent=t(`visual.puppet.${type}.title`);description.textContent=t(`visual.puppet.${type}.description`);copy.append(typeName,description);option.append(radio,mark,copy);typeGrid.append(option);
+      }
+      card.append(typeGrid);
+      const concepts=document.createElement('section');concepts.className='character-concepts cast-character-concepts';
+      const conceptHeading=document.createElement('div');conceptHeading.className='character-concepts-heading';const conceptTitle=document.createElement('strong');conceptTitle.textContent=t('cast.modelSheet');const conceptHint=document.createElement('span');conceptHint.textContent=t(design.conceptCandidates?.length?'cast.modelSheetHint':'cast.modelSheetEmpty');conceptHeading.append(conceptTitle,conceptHint);concepts.append(conceptHeading);
+      if(design.selectedConcept){const selected=document.createElement('figure');selected.className='cast-selected-model';const image=document.createElement('img');image.src=`/api/workflow-concept/${project.id}/${design.selectedConcept}`;image.alt=t('visual.characterConceptAlt',{name:character.name});image.loading='lazy';const caption=document.createElement('figcaption');caption.textContent=t('cast.currentModel');selected.append(image,caption);concepts.append(selected);}
+      const candidates=document.createElement('div');candidates.className='character-concept-grid';
+      for(const imageId of design.conceptCandidates||[]){const label=document.createElement('label');label.className='character-concept-option'+(design.selectedConcept===imageId?' selected':'');const image=document.createElement('img');image.src=`/api/workflow-concept/${project.id}/${imageId}`;image.alt=t('visual.characterConceptAlt',{name:character.name});image.loading='lazy';const radio=document.createElement('input');radio.type='radio';radio.name=`cast-concept-${index}`;radio.value=imageId;radio.checked=design.selectedConcept===imageId;radio.dataset.castConcept=imageId;radio.disabled=running||busy;const caption=document.createElement('span');caption.textContent=design.selectedConcept===imageId?t('visual.characterSelected'):t('visual.characterChoose');label.append(image,radio,caption);candidates.append(label);}
+      if(candidates.children.length)concepts.append(candidates);
+      const feedback=document.createElement('label');feedback.className='cast-feedback-label';feedback.textContent=t('cast.feedbackLabel');const feedbackInput=document.createElement('textarea');feedbackInput.rows=3;feedbackInput.maxLength=5000;feedbackInput.placeholder=t('cast.feedbackPlaceholder');feedbackInput.value=design.designFeedback||'';feedbackInput.dataset.castFeedback='true';feedbackInput.disabled=running||busy||!designPackageReady;feedback.append(feedbackInput);concepts.append(feedback);
+      const actions=document.createElement('div');actions.className='character-image-actions';const generate=document.createElement('button');generate.type='button';generate.className='button secondary';generate.dataset.castGenerate='true';generate.textContent=castGeneratingCharacter===character.name?t('cast.generatingDesign'):t(design.conceptCandidates?.length?'visual.characterRegenerate':'visual.characterGenerate');generate.disabled=running||busy||!designPackageReady;
+      const upload=document.createElement('button');upload.type='button';upload.className='button secondary';upload.textContent=t('visual.characterUpload');upload.disabled=running||busy||!designPackageReady;const uploadInput=document.createElement('input');uploadInput.type='file';uploadInput.accept='image/png,image/jpeg,image/webp';uploadInput.hidden=true;uploadInput.setAttribute('aria-label',t('visual.characterUploadLabel',{name:character.name}));upload.onclick=()=>uploadInput.click();
+      const confirm=document.createElement('button');confirm.type='button';confirm.className='button primary';confirm.dataset.castConfirmCharacter='true';confirm.textContent=t(design.designStatus==='approved'?'cast.designConfirmed':'cast.confirmDesign');confirm.disabled=running||busy||!designPackageReady||!design.selectedConcept||design.designStatus==='approved';actions.append(generate,upload,uploadInput,confirm);concepts.append(actions);
+      uploadInput.onchange=event=>{const file=event.target.files?.[0];if(!file)return;flowWork(async()=>{if(file.size>15_000_000)throw new Error(t('visual.characterUploadTooLarge'));workflow=await api('/api/character-image',{projectId:project.id,characterName:character.name,name:file.name,data:await fileData(file)});notify(t('visual.characterUploaded',{name:character.name}));}).finally(()=>{uploadInput.value='';});};
+      card.append(concepts);
+    }
+    cast.append(card);
   });
   const guidance=document.createElement('p');guidance.className='help';guidance.textContent=t('cast.storyAuthority');cast.append(guidance);root.append(cast);
   const scenes=document.createElement('section');scenes.className='plan-cast-scenes';
@@ -259,6 +323,10 @@ function showStage(stage) {
       renderWorkflow();
       notify(t('cast.requiredBeforeVisual'),true);
       return;
+    }
+    if(tier==='picture'&&Array.isArray(characters)&&characters.length){
+      const designs=artifactStatus('visualPackage').package?.characters||[];
+      if(designs.length!==characters.length||designs.some(item=>item.designStatus!=='approved')){flowStage='cast';renderWorkflow();notify(t('cast.confirmAllBeforeVisual'),true);return;}
     }
   }
   if(['animatic','production','review','delivery'].includes(stage) && artifactStatus('visualPackage').status!=='approved') {
@@ -589,11 +657,16 @@ function appendRawVisualData(content, values) {
   const pre=document.createElement('pre'); pre.textContent=displayValue(values); details.append(summary,pre); content.append(details);
 }
 function artifactStatus(name) { return workflow?.contract?.artifacts?.[name] || {status:'missing'}; }
+function castDesignPackageReady() {
+  const artifact=artifactStatus('visualPackage'), expected=(workflow?.plan?.characters||[]).map(item=>String(item.name||'').trim().toLocaleLowerCase()), actual=(artifact.package?.characters||[]).map(item=>String(item.name||'').trim().toLocaleLowerCase());
+  return ['ready','approved'].includes(artifact.status)&&expected.length>0&&actual.length===expected.length&&expected.every(name=>actual.includes(name));
+}
 function renderVisualStage(running) {
   const artifact=artifactStatus('visualPackage'), state=$('visual-state'), content=$('visual-content');
   content.replaceChildren();
   if(project?.id && visualTabProject!==project.id){visualTabProject=project.id;visualTab=localStorage.getItem(`ontoscience-visual-tab:${project.id}`)||'style';visualSetIndex=0;}
-  if(!visualTabs.some(tab=>tab.key===visualTab)) visualTab=visualTabs[visualTabs.length-1].key;
+  const tabsForStage=tabsForVisualStage();
+  if(!tabsForStage.some(tab=>tab.key===visualTab)) visualTab=tabsForStage[0].key;
   const packageData=artifact.package;
   if(running && ['visual','plan'].includes(workflow.job?.kind)){ state.textContent=t('visual.running'); state.className='stage-state loading'; }
   else if(running){ state.textContent=t('visual.otherJob'); state.className='stage-state'; }
@@ -621,15 +694,15 @@ function renderVisualStage(running) {
   const values=visualDraft || packageData || {};
   const editable=visualEditMode && !!packageData && !running;
   const tabs=$('visual-tabs'); tabs.replaceChildren();
-  visualTabs.forEach((tab,index)=>{
+  tabsForStage.forEach((tab,index)=>{
     const button=document.createElement('button'); button.type='button'; button.className='visual-tab'+(visualTab===tab.key?' active':'')+(visualConfirmed.has(tab.key)?' confirmed':'');
     button.setAttribute('role','tab'); button.setAttribute('aria-selected',String(visualTab===tab.key)); button.textContent=`${visualConfirmed.has(tab.key)?'✓ ':''}${index+1}. ${t(tab.label)}`;
     button.onclick=()=>{ if(visualEditMode) visualDraft=collectVisualPackage(); visualTab=tab.key; if(project?.id)localStorage.setItem(`ontoscience-visual-tab:${project.id}`,visualTab); renderWorkflow(); };
     tabs.append(button);
   });
-  const currentIndex=visualTabs.findIndex(tab=>tab.key===visualTab);
-  $('visual-step-meta').textContent=t('visual.step',{current:currentIndex+1,total:visualTabs.length,title:t(visualTabs[currentIndex].label)});
-  const tab=visualTabs[currentIndex];
+  const currentIndex=tabsForStage.findIndex(tab=>tab.key===visualTab);
+  $('visual-step-meta').textContent=t('visual.step',{current:currentIndex+1,total:tabsForStage.length,title:t(tabsForStage[currentIndex].label)});
+  const tab=tabsForStage[currentIndex];
   const value=tab.key==='style' ? (values.style || fallback) : tab.key==='sound' ? (values.sound || workflow.intake?.music) : values[tab.key];
   content.append(renderVisualSection(t(tab.label), value, tab.key, editable, running));
   // A restored project can already contain an approved package while its
@@ -653,7 +726,7 @@ function renderVisualStage(running) {
   $('visual-edit').textContent=t(visualEditMode?'visual.cancelEdit':'visual.editPackage');
   $('visual-save').hidden=!visualEditMode;
   $('visual-previous').hidden=currentIndex<=0;
-  $('visual-next').hidden=currentIndex===visualTabs.length-1;
+  $('visual-next').hidden=currentIndex===tabsForStage.length-1;
   $('visual-next').disabled=running||busy||!packageData;
   $('visual-next').textContent=t(visualEditMode?'visual.saveAndContinue':'visual.confirmAndContinue');
   $('visual-review-panel').hidden=visualEditMode||!packageData;
@@ -760,6 +833,30 @@ function renderWorkflow() {
   $('flow-title').textContent=project.title;
   $('context-title').textContent=project.title;
   $('context-status').textContent=(job.kind?t('job.'+job.kind)+' · ':'')+t(jobLabels[job.status]||'job.notStarted');
+  const activityElement=$('context-activity'), errorElement=$('context-error');
+  const age=value=>{const seconds=Math.max(0,Math.floor(value||0));return seconds<60?`${seconds}s`:`${Math.floor(seconds/60)}m ${seconds%60}s`;};
+  const activity=jobActivity||{};
+  const elapsed=activity.elapsedSeconds??(job.started?Math.max(0,Math.floor(Date.now()/1000-job.started)):0);
+  const taskPhase={plan:'plan',cast:'cast',visual:'visual',produce:'production',revise:'production',continue:'production',verify:'verify'}[job.kind]||'working';
+  const idle=activity.idleSeconds;
+  const stale=running&&(idle==null||idle>=60);
+  activityElement.dataset.state=job.status||'idle';
+  activityElement.dataset.stale=String(stale);
+  if(running) {
+    let detail=t('context.elapsed',{time:age(elapsed)});
+    if(idle==null) detail+=` · ${t('context.waitingActivity')}`;
+    else if(idle>=300) detail+=` · ${t('context.stalled',{time:age(idle)})}`;
+    else detail+=` · ${t('context.lastActivity',{time:age(idle)})}`;
+    activityElement.textContent=`${t('context.phase.'+taskPhase)} · ${detail}`;
+  } else if(job.status==='succeeded') {
+    activityElement.textContent=t('context.completed',{time:age(elapsed)});
+  } else if(job.status==='failed') {
+    activityElement.textContent=t('context.failed',{time:age(elapsed)});
+  } else if(job.status==='interrupted'||job.status==='cancelled') {
+    activityElement.textContent=t('context.stopped',{status:t(jobLabels[job.status])});
+  } else activityElement.textContent=t('context.noActiveJob');
+  errorElement.hidden=!(job.status==='failed'&&job.error);
+  errorElement.textContent=job.error||'';
   $('context-approval').textContent=t(planDirty?'plan.unsaved':workflow.artifactStale&&workflow.artifact?'job.approvalStale':workflow.artifactApproved?'job.artifactApproved':workflow.artifact?'job.awaitReview':workflow.planApproved?'plan.approved':workflow.plan?'job.planPending':'job.planNeeded');
   $('runner-state').textContent=t(runner?(runner.available?'job.runnerReady':'job.runnerMissing'):'context.checking');
   $('runner-state').className=runner&&!runner.available?'error':'';
@@ -786,7 +883,10 @@ function renderWorkflow() {
   renderPlan(running);
   renderCast(running);
   $('approve-plan').disabled=!workflow.plan||running||busy||workflowDirty;
-  $('cast-confirm').disabled=!planDraft||running||busy||workflowDirty||planDirty;
+  const castDesigns=artifactStatus('visualPackage').package?.characters||[], castPackageReady=castDesignPackageReady();
+  const castAllConfirmed=castPackageReady&&castDesigns.every(item=>item.designStatus==='approved'&&item.selectedConcept);
+  $('cast-confirm').textContent=workflow.intake?.tier==='picture'?t(!castPackageReady?(workflow.job?.kind==='cast-designs'&&['failed','interrupted','cancelled'].includes(workflow.job?.status)?'cast.retryDesignSetup':'cast.prepareDesigns'):castAllConfirmed?'cast.continueToVisual':'cast.confirmEachDesign'):t('cast.confirm');
+  $('cast-confirm').disabled=!planDraft||running||busy||workflowDirty||planDirty||(workflow.intake?.tier==='picture'&&castPackageReady&&!castAllConfirmed)|| (workflow.intake?.tier==='picture'&&!workflow.planApproved);
   $('retry-plan').disabled=running||busy||!Object.keys(workflow.intake).length;
   $('edit-direction').disabled=running||busy;
   $('production-status').textContent=t(running?(job.kind==='plan'?'job.planWorking':'job.produceWorking'):job.status==='succeeded'?(job.kind==='plan'?'job.planDone':'job.produceDone'):(jobLabels[job.status]||'job.awaitStart'));
@@ -797,7 +897,6 @@ function renderWorkflow() {
   const completed=job.status==='succeeded', failed=job.status==='failed';
   activityBox.hidden=!(tracksProduction&&(running||completed||failed));
   if(tracksProduction&&(running||completed||failed)) {
-    const age=value=>{const seconds=Math.max(0,Math.floor(value||0));return seconds<60?`${seconds}s`:`${Math.floor(seconds/60)}m ${seconds%60}s`;};
     const activity=jobActivity||{};
     const idle=activity.idleSeconds;
     const stale=running&&(idle==null||idle>=60);
@@ -862,11 +961,25 @@ async function flowWork(fn) {
   try{await fn();}catch(error){notify(error.message,true);}
   finally{busy=false;renderWorkflow();}
 }
-async function startJob(kind,feedback='') {
+async function startJob(kind,feedback='',returnStage=null) {
   const feedbackImages=kind==='revise'?await Promise.all(revisionImages.map(async image=>({name:image.name,data:await fileData(image.file)}))):[];
-  workflow=await api('/api/job',{projectId:project.id,kind,feedback,feedbackImages});
+  workflow=await api('/api/job',{projectId:project.id,kind,feedback,feedbackImages,returnStage});
   if(kind==='revise'){revisionImages.forEach(image=>URL.revokeObjectURL(image.url));revisionImages=[];$('review-feedback').value='';}
-  flowStage=kind==='visual'?'visual':kind==='cast'?'cast':kind==='plan'?'plan':'production';renderWorkflow();schedulePoll();
+  flowStage=returnStage|| (kind==='visual'?'visual':kind==='cast'||kind==='cast-designs'?'cast':kind==='plan'?'plan':'production');renderWorkflow();schedulePoll();
+}
+async function prepareStoryCharacterDesigns({automatic=false}={}) {
+  if(!project||!workflow||workflow.intake?.tier!=='picture'||!workflow.planApproved||!workflow.plan?.characters?.length||castDesignPackageReady())return false;
+  const job=workflow.job||{};
+  if(job.status==='running'||(job.kind==='cast-designs'&&['failed','interrupted','cancelled'].includes(job.status)))return false;
+  if(automatic&&!['concepts_pending','character_concepts'].includes(workflow.visualGeneration?.mode)&&workflow.visualGeneration?.status!=='queued')return false;
+  await startJob('cast-designs','', 'cast');
+  return true;
+}
+function maybePrepareStoryCharacterDesigns() {
+  if(!project||!workflow||window.__castDesignAutoStartProject===project.id)return;
+  const projectId=project.id;
+  window.__castDesignAutoStartProject=projectId;
+  prepareStoryCharacterDesigns({automatic:true}).catch(error=>notify(error.message,true));
 }
 function schedulePoll() {
   clearTimeout(pollTimer);
@@ -878,8 +991,8 @@ function schedulePoll() {
       if(project?.id!==id)return;
       workflow=next;jobActivity=log.activity||null;$('job-log').textContent=log.log||t('job.preparing');
       if(workflow.job.status==='succeeded') {
-        flowStage=workflow.job.kind==='plan'?'plan':workflow.job.kind==='cast'?'cast':workflow.job.kind==='visual'?'visual':'review';
-        const message=workflow.job.kind==='plan'?'job.planGenerated':workflow.job.kind==='cast'?'cast.generated':workflow.job.kind==='visual'?'visual.generated':'job.pilotGenerated';
+        flowStage=workflow.job.returnStage|| (workflow.job.kind==='plan'?'plan':workflow.job.kind==='cast'||workflow.job.kind==='cast-designs'?'cast':workflow.job.kind==='visual'?'visual':'review');
+        const message=workflow.job.kind==='plan'?'job.planGenerated':workflow.job.kind==='cast'?'cast.generated':workflow.job.kind==='cast-designs'?'cast.designPackageReady':workflow.job.kind==='visual'?(workflow.job.returnStage==='cast'?'cast.designPackageReady':'visual.generated'):'job.pilotGenerated';
         notify(t(message));
       }
       renderWorkflow();if(workflow.job.status==='running')schedulePoll();
@@ -907,9 +1020,20 @@ function bindWorkflow() {
   $('add-chapter').onclick=()=>{planDraft.chapters.push({title:t('plan.newChapter'),narration:'',visual:''});renderedPlan=null;$('cast-content').dataset.version='';updatePlanDraft();};
   $('plan-feedback').oninput=()=>{$('retry-plan').textContent=t($('plan-feedback').value.trim()?'plan.revise':'action.regenerate');};
   $('retry-plan').onclick=()=>flowWork(async()=>{if(workflowDirty)await saveIntake();await savePlan();await startJob('plan',$('plan-feedback').value.trim());});
-  $('approve-plan').onclick=()=>flowWork(async()=>{await savePlan();await flowAction('approve-plan');showStage('cast');});
+  $('approve-plan').onclick=()=>flowWork(async()=>{await savePlan();await flowAction('approve-plan');showStage('cast');if(workflow.intake?.tier==='picture')await prepareStoryCharacterDesigns();});
   $('cast-back').onclick=()=>showStage('plan');
-  $('cast-confirm').onclick=()=>flowWork(async()=>{await savePlan();if(!workflow.planApproved)await flowAction('approve-plan');showStage('visual');await startJob('visual');});
+  $('cast-confirm').onclick=()=>flowWork(async()=>{await savePlan();if(!workflow.planApproved)await flowAction('approve-plan');if(workflow.intake?.tier==='picture'&&!castDesignPackageReady()){await prepareStoryCharacterDesigns();return;}const designs=artifactStatus('visualPackage').package?.characters||[];if(workflow.intake?.tier==='picture'&&designs.some(item=>item.designStatus!=='approved'||!item.selectedConcept)){notify(t('cast.confirmAllBeforeVisual'),true);return;}showStage('visual');if(!artifactStatus('visualPackage').package)await startJob('visual');});
+  $('cast-content').addEventListener('click',event=>{if(event.target.closest('[data-retry-cast-designs]'))flowWork(async()=>{await startJob('cast-designs','','cast');});});
+  $('cast-content').addEventListener('change',event=>{
+    const card=event.target.closest('.cast-character-card');if(!card)return;const name=card.dataset.characterName;
+    if(event.target.matches('[data-cast-concept]'))flowWork(async()=>{workflow=await flowAction('select-character-design',{characterName:name,conceptId:event.target.value});notify(t('visual.characterSelectedNotice',{name}));});
+    if(event.target.matches('[data-cast-puppet]'))flowWork(async()=>{const visualPackage=structuredClone(artifactStatus('visualPackage').package||{}),target=visualPackage.characters?.find(item=>item.name===name);if(!target)throw new Error(t('visual.characterMissing'));target.puppetType=event.target.value;target.designStatus='pending';workflow=await flowAction('visual-edit',{visualPackage});});
+  });
+  $('cast-content').addEventListener('click',event=>{
+    const card=event.target.closest('.cast-character-card');if(!card)return;const name=card.dataset.characterName;
+    if(event.target.closest('[data-cast-confirm-character]'))flowWork(async()=>{workflow=await flowAction('confirm-character-design',{characterName:name});notify(t('cast.designConfirmedNotice',{name}));});
+    if(event.target.closest('[data-cast-generate]')){const feedback=card.querySelector('[data-cast-feedback]')?.value.trim()||'';castGeneratingCharacter=name;flowWork(async()=>{workflow=await api('/api/character-concepts',{projectId:project.id,characterName:name,feedback});notify(t(feedback?'cast.designRegenerated':'visual.characterGenerated',{name}));}).finally(()=>{castGeneratingCharacter='';renderWorkflow();});}
+  });
   $('continue-book').onclick=()=>flowWork(async()=>{await startJob('continue');});
   $('cancel-job').onclick=()=>flowWork(async()=>{await flowAction('cancel');clearTimeout(pollTimer);});
   $('retry-job').onclick=()=>flowWork(async()=>{const kind=workflow.job.kind==='verify'?workflow.job.sourceKind:workflow.job.kind;await startJob(kind,workflow.job.feedback||'');});
@@ -924,8 +1048,8 @@ function bindWorkflow() {
     visualDraft=visualPackage;
     flowWork(async()=>{await flowAction('visual-edit',{visualPackage});visualEditMode=false;visualDraft=null;notify(t('visual.saved'));});
   };
-  $('visual-previous').onclick=()=>{if(visualEditMode)visualDraft=collectVisualPackage();const index=visualTabs.findIndex(tab=>tab.key===visualTab);if(index>0){visualTab=visualTabs[index-1].key;if(project?.id)localStorage.setItem(`ontoscience-visual-tab:${project.id}`,visualTab);renderWorkflow();}};
-  $('visual-next').onclick=()=>{if(visualEditMode){const visualPackage=collectVisualPackage();visualDraft=visualPackage;flowWork(async()=>{await flowAction('visual-edit',{visualPackage});visualEditMode=false;visualDraft=null;visualConfirmed.add(visualTab);const index=visualTabs.findIndex(tab=>tab.key===visualTab);visualTab=visualTabs[Math.min(index+1,visualTabs.length-1)].key;if(project?.id)localStorage.setItem(`ontoscience-visual-tab:${project.id}`,visualTab);notify(t('visual.saved'));});}else{visualConfirmed.add(visualTab);const index=visualTabs.findIndex(tab=>tab.key===visualTab);if(index<visualTabs.length-1){visualTab=visualTabs[index+1].key;if(project?.id)localStorage.setItem(`ontoscience-visual-tab:${project.id}`,visualTab);renderWorkflow();}}};
+  $('visual-previous').onclick=()=>{if(visualEditMode)visualDraft=collectVisualPackage();const tabs=tabsForVisualStage(),index=tabs.findIndex(tab=>tab.key===visualTab);if(index>0){visualTab=tabs[index-1].key;if(project?.id)localStorage.setItem(`ontoscience-visual-tab:${project.id}`,visualTab);renderWorkflow();}};
+  $('visual-next').onclick=()=>{const tabs=tabsForVisualStage();if(visualEditMode){const visualPackage=collectVisualPackage();visualDraft=visualPackage;flowWork(async()=>{await flowAction('visual-edit',{visualPackage});visualEditMode=false;visualDraft=null;visualConfirmed.add(visualTab);const index=tabs.findIndex(tab=>tab.key===visualTab);visualTab=tabs[Math.min(index+1,tabs.length-1)].key;if(project?.id)localStorage.setItem(`ontoscience-visual-tab:${project.id}`,visualTab);notify(t('visual.saved'));});}else{visualConfirmed.add(visualTab);const index=tabs.findIndex(tab=>tab.key===visualTab);if(index<tabs.length-1){visualTab=tabs[index+1].key;if(project?.id)localStorage.setItem(`ontoscience-visual-tab:${project.id}`,visualTab);renderWorkflow();}}};
   $('visual-feedback-scope').onchange=()=>renderWorkflow();
   $('visual-content').addEventListener('change',event=>{
     const radio=event.target.closest('[data-character-concept]');if(!radio?.checked)return;

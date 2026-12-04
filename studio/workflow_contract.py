@@ -96,11 +96,7 @@ def migrate(state):
     invalid_picture_cast = (
         result.get("intake", {}).get("tier") == "picture"
         and isinstance(result.get("plan"), dict)
-        and (
-            not expected_names
-            or (visual.get("status") in ("ready", "approved") and any(name in placeholders for name in visual_names))
-            or (visual.get("status") in ("ready", "approved") and visual_names != expected_names)
-        )
+        and not expected_names
     )
     if invalid_picture_cast and result.get("job", {}).get("kind") != "cast":
         result["planApproved"] = False
@@ -108,6 +104,16 @@ def migrate(state):
             contract["artifacts"]["storyPackage"].update({"status": "ready", "version": max(1, contract["artifacts"]["storyPackage"].get("version", 0))})
         visual.update({"status": "missing", "approvedAt": None, "error": "请先补全故事角色，再生成逐个人物的视觉设定。"})
         contract["stage"] = "story"
+    elif (result.get("intake", {}).get("tier") == "picture"
+          and expected_names
+          and visual.get("status") in ("ready", "approved")
+          and (any(name in placeholders for name in visual_names) or visual_names != expected_names)):
+        # A stale visual cast is a system-owned regeneration task. Keep the
+        # approved story intact; never send the creator back to edit a correct
+        # story because its derived character package drifted.
+        visual.update({"status": "missing", "approvedAt": None,
+                       "error": "角色设定与已确认故事人物不一致，需要按故事重新生成。"})
+        contract["stage"] = "visual"
     return result
 
 
@@ -176,6 +182,11 @@ def validate_visual_package(package, expected_characters=None):
         item.setdefault("puppetType", "figurePuppet")
         if item["puppetType"] not in PUPPET_TYPES:
             raise ValueError("角色制作类型无效")
+        item.setdefault("designStatus", "pending")
+        if item["designStatus"] not in ("pending", "changes_requested", "approved"):
+            raise ValueError("角色定型状态无效")
+        if "designFeedback" in item and (not isinstance(item["designFeedback"], str) or len(item["designFeedback"]) > 5000):
+            raise ValueError("角色修改建议无效")
         if any(not isinstance(item.get(field), str) or not item[field].strip() for field in ('design', 'appearance', 'frontView', 'sideView', 'palette', 'costume', 'continuity')):
             raise ValueError('每个角色都需要造型方向、外观、正侧面、配色、服装和连续性设定')
         if item.get('selectedConcept') and item['selectedConcept'] not in item.get('conceptCandidates', []):

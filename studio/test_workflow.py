@@ -10,8 +10,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from projects import ProjectStore
-from workflow import (Workflow, atomic_json, local_visual_package, materialize_character_references,
-                      output_book, preserve_character_choices, validate_selected_character_concepts)
+from workflow import (CAST_SCHEMA, Workflow, atomic_json, local_visual_package, materialize_character_references,
+                      classify_agent_failure, output_book, preserve_character_choices, validate_cast,
+                      validate_selected_character_concepts)
 from character_concepts import save_character_image
 
 
@@ -26,6 +27,28 @@ class WorkflowTest(unittest.TestCase):
     def intake(self):
         return self.flow.update(self.pid, 'intake', {'intake': {'source': 'Water cycle', 'tier': 'lesson', 'language': 'zh', 'engine': 'edge'}})
 
+    def test_cast_normalizes_agent_snake_case_visual_cues_to_canonical_contract(self):
+        result = validate_cast([{'name': 'Little Red', 'role': 'protagonist', 'visual_cues': 'Red hood and basket'}])
+        self.assertEqual(result, [{'name': 'Little Red', 'role': 'protagonist', 'visualCues': 'Red hood and basket'}])
+
+    def test_cast_rejects_missing_visual_cues_after_alias_normalization(self):
+        with self.assertRaisesRegex(ValueError, '可识别的外形线索'):
+            validate_cast([{'name': 'Little Red', 'role': 'protagonist'}])
+
+    def test_cast_output_schema_requires_every_property_for_strict_json_mode(self):
+        def check(schema):
+            if not isinstance(schema, dict):
+                return
+            properties = schema.get('properties', {})
+            if properties:
+                self.assertEqual(set(schema.get('required', [])), set(properties))
+                for value in properties.values():
+                    check(value)
+            check(schema.get('items'))
+
+        check(CAST_SCHEMA)
+        self.assertNotIn('reason', CAST_SCHEMA['properties'])
+
     def approved_plan(self, chapters=1):
         self.intake()
         plan = {'summary': 'A complete story package', 'chapters': [
@@ -35,6 +58,102 @@ class WorkflowTest(unittest.TestCase):
         self.flow.update(self.pid, 'plan', {'plan': plan})
         self.flow.update(self.pid, 'approve-plan', {})
         return self.flow.read(self.pid)
+
+    def test_upstream_failure_has_clear_recovery_message(self):
+        code, message = classify_agent_failure(
+            'ERROR: {"error":{"message":"Upstream request failed","type":"upstream_error"}}', 1)
+        self.assertEqual(code, 'upstream_error')
+        self.assertIn('模型服务', message)
+        self.assertIn('故事内容和人物清单没有被修改', message)
+        self.assertNotIn('Agent 执行失败', message)
+
+    def test_legacy_visual_failure_is_recovered_as_upstream_error(self):
+        state = self.approved_plan()
+        state['intake']['tier'] = 'picture'
+        state['plan']['characters'] = [{'name': 'Red', 'role': 'protagonist', 'visualCues': 'Red hood and basket'}]
+        state['planApproved'] = True
+        state['job'] = {'id': 'legacy-visual-job', 'kind': 'visual', 'status': 'failed',
+                        'returnStage': 'cast', 'error': 'Agent 执行失败，请展开执行记录查看网络、认证或依赖错误。'}
+        state['contract']['artifacts']['visualPackage'].update(status='failed', error=state['job']['error'])
+        self.flow.write(self.pid, state)
+        log = self.flow.folder(self.pid) / 'jobs' / 'legacy-visual-job' / 'agent.log'
+        log.parent.mkdir(parents=True)
+        log.write_text('ERROR: {"error":{"message":"Upstream request failed","type":"upstream_error"}}')
+
+        loaded = self.flow.read(self.pid)
+
+        self.assertEqual(loaded['job']['status'], 'failed')
+        self.assertEqual(loaded['job']['failureCode'], 'upstream_error')
+        self.assertEqual(loaded['contract']['artifacts']['visualPackage']['status'], 'missing')
+        self.assertEqual(loaded['visualGeneration']['status'], 'queued')
+        self.assertIn('自动重新准备', loaded['contract']['artifacts']['visualPackage']['error'])
+
+    def test_visual_job_retries_one_upstream_failure_and_completes(self):
+        self.approved_plan()
+        call_count = 0
+
+        class Process:
+            def __init__(self, code): self.code = code
+            def poll(self): return self.code
+            def wait(self, *args, **kwargs): return self.code
+
+        def popen(*args, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 2:
+                kwargs['stdout'].write('ERROR: {"error":{"message":"Upstream request failed","type":"upstream_error"}}\n')
+                kwargs['stdout'].flush()
+                return Process(1)
+            return Process(0)
+
+        with patch.object(self.flow, 'available', return_value={'available': True}), patch('workflow.subprocess.Popen', side_effect=popen):
+            started = self.flow.start(self.pid, 'visual')
+            folder = self.flow.folder(self.pid) / 'jobs' / started['job']['id']
+            (folder / 'result.txt').write_text(json.dumps(local_visual_package(self.flow.read(self.pid))), encoding='utf-8')
+            self.flow.run(self.pid, started, '')
+
+        loaded = self.flow.read(self.pid)
+        self.assertEqual(call_count, 3)  # worker, failed agent attempt, successful retry
+        self.assertEqual(loaded['job']['status'], 'succeeded')
+        self.assertEqual(loaded['job']['autoRetryAttempt'], 1)
+
+    def test_cast_visual_job_recovers_to_story_matched_package_after_upstream_retries(self):
+        self.approved_plan()
+        state = self.flow.read(self.pid)
+        state['intake']['tier'] = 'picture'
+        state['plan']['characters'] = [{'name': 'Red', 'role': 'protagonist', 'visualCues': 'Red hood and basket'}]
+        state['planApproved'] = True
+        self.flow.write(self.pid, state)
+        call_count = 0
+
+        class Process:
+            def poll(self): return 1
+            def wait(self, *args, **kwargs): return 1
+
+        def popen(*args, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            if call_count > 1:
+                kwargs['stdout'].write('ERROR: {"error":{"message":"Upstream request failed","type":"upstream_error"}}\n')
+                kwargs['stdout'].flush()
+                return Process()
+            process = Process()
+            process.poll = lambda: 0
+            process.wait = lambda *args, **kwargs: 0
+            return process
+
+        with patch.object(self.flow, 'available', return_value={'available': True}), patch('workflow.subprocess.Popen', side_effect=popen):
+            started = self.flow.start(self.pid, 'visual', return_stage='cast')
+            self.flow.run(self.pid, started, '')
+
+        loaded = self.flow.read(self.pid)
+        visual = loaded['contract']['artifacts']['visualPackage']
+        self.assertEqual(call_count, 3)  # worker plus two agent attempts
+        self.assertEqual(loaded['job']['status'], 'failed')
+        self.assertEqual(loaded['job']['failureCode'], 'upstream_error')
+        self.assertEqual(visual['status'], 'missing')
+        self.assertEqual(loaded['visualGeneration']['mode'], 'concepts_pending')
+        self.assertEqual(loaded['visualGeneration']['status'], 'queued')
 
     def run_visual_job(self, feedback=''):
         """Run a visual job with the JSON artifact a real visual agent returns."""
@@ -98,6 +217,15 @@ class WorkflowTest(unittest.TestCase):
         self.assertGreaterEqual(activity['elapsedSeconds'], 869)
         self.assertLessEqual(activity['elapsedSeconds'], 871)
         self.assertFalse(activity['running'])
+
+    def test_activity_exposes_cast_phase_and_failed_terminal_state(self):
+        state = self.production_ready_state('failed-cast-job', kind='cast')
+        state['job'].update(status='failed', started=time.time() - 9, finished=time.time(), error='Agent returned invalid cast data')
+        self.flow.write(self.pid, state)
+        activity = self.flow.activity(self.pid)
+        self.assertEqual(activity['phase'], 'cast')
+        self.assertFalse(activity['running'])
+        self.assertEqual(self.flow.read(self.pid)['job']['error'], 'Agent returned invalid cast data')
 
     def test_visual_job_generates_a_concrete_package(self):
         state = self.approved_plan()
@@ -198,8 +326,8 @@ class WorkflowTest(unittest.TestCase):
             started = self.flow.start(self.pid, 'cast')
             job_folder = self.flow.folder(self.pid) / 'jobs' / started['job']['id']
             (job_folder / 'result.txt').write_text(json.dumps({'characters': [
-                {'name': 'Little Red Riding Hood', 'role': 'protagonist', 'visualCues': 'Red cloak and basket'},
-                {'name': 'Wolf', 'role': 'antagonist', 'visualCues': 'Grey fur and sharp ears'},
+                {'name': 'Little Red Riding Hood', 'role': 'protagonist', 'visual_cues': 'Red cloak and basket'},
+                {'name': 'Wolf', 'role': 'antagonist', 'visual_cues': 'Grey fur and sharp ears'},
             ]}))
             self.flow.run(self.pid, started, '')
 
@@ -242,6 +370,72 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(preserved['characters'][0]['selectedConcept'], 'a' * 32)
         self.assertEqual(preserved['characters'][0]['conceptCandidates'], ['a' * 32])
 
+    def test_character_model_sheet_is_cleared_when_story_appearance_changes(self):
+        old = local_visual_package({'plan': {'characters': [
+            {'name': 'Mara', 'role': 'hero', 'visualCues': 'Red hood'},
+        ]}})
+        old['characters'][0].update(
+            puppetType='bitmap', conceptCandidates=['a' * 32], selectedConcept='a' * 32,
+            designStatus='approved', designFeedback='Keep the red hood',
+        )
+        regenerated = local_visual_package({'plan': {'characters': [
+            {'name': 'Mara', 'role': 'hero', 'visualCues': 'Blue coat and a walking stick'},
+        ]}})
+
+        preserved = preserve_character_choices(regenerated, old)
+
+        self.assertEqual(preserved['characters'][0]['puppetType'], 'bitmap')
+        self.assertNotIn('conceptCandidates', preserved['characters'][0])
+        self.assertNotIn('selectedConcept', preserved['characters'][0])
+        self.assertNotEqual(preserved['characters'][0].get('designStatus'), 'approved')
+
+    def test_invalid_approved_character_package_is_queued_for_automatic_rebuild(self):
+        self.flow.update(self.pid, 'intake', {'intake': {
+            'source': 'Little Red Riding Hood', 'tier': 'picture', 'language': 'en', 'engine': 'edge',
+        }})
+        plan = {'summary': 'A short retelling', 'characters': [
+            {'name': 'Red', 'role': 'protagonist', 'visualCues': 'Red hood and basket'},
+        ], 'chapters': [{'title': 'The forest', 'narration': 'Red enters the forest.', 'visual': 'Red walks among trees.'}]}
+        self.flow.update(self.pid, 'plan', {'plan': plan})
+        self.flow.update(self.pid, 'approve-plan', {})
+        state = self.flow.read(self.pid)
+        package = local_visual_package(state)
+        # The cast matches the story, but a malformed design field must still
+        # invalidate the visual package and start the guided recovery path.
+        package['characters'][0]['sideView'] = ''
+        state['contract']['artifacts']['visualPackage'].update(status='approved', package=package)
+        state['contract']['stage'] = 'visual'
+        self.flow.write(self.pid, state)
+
+        loaded = self.flow.read(self.pid)
+
+        visual = loaded['contract']['artifacts']['visualPackage']
+        self.assertEqual(visual['status'], 'missing')
+        self.assertIsNone(visual['approvedAt'])
+        self.assertEqual(loaded['contract']['stage'], 'visual')
+        self.assertEqual(loaded['visualGeneration']['mode'], 'concepts_pending')
+        self.assertEqual(loaded['visualGeneration']['status'], 'queued')
+        self.assertIn('Studio 正在自动重新准备', visual['error'])
+
+    def test_rebuild_discards_missing_character_image_references(self):
+        old = local_visual_package({'plan': {'characters': [
+            {'name': 'Red', 'role': 'protagonist', 'visualCues': 'Red hood and basket'},
+        ]}})
+        old['characters'][0].update(
+            puppetType='bitmap', conceptCandidates=['a' * 32], selectedConcept='a' * 32,
+            designStatus='approved',
+        )
+        regenerated = local_visual_package({'plan': {'characters': [
+            {'name': 'Red', 'role': 'protagonist', 'visualCues': 'Red hood and basket'},
+        ]}})
+
+        preserved = preserve_character_choices(regenerated, old, self.flow.folder(self.pid))
+
+        self.assertEqual(preserved['characters'][0]['puppetType'], 'bitmap')
+        self.assertNotIn('conceptCandidates', preserved['characters'][0])
+        self.assertNotIn('selectedConcept', preserved['characters'][0])
+        self.assertNotEqual(preserved['characters'][0].get('designStatus'), 'approved')
+
     def test_selected_character_image_is_copied_into_production_reference(self):
         package = local_visual_package({'plan': {'characters': [
             {'name': 'Mara', 'role': 'hero', 'visualCues': 'Red hood'},
@@ -266,6 +460,24 @@ class WorkflowTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '图片不存在，请重新上传或生成'):
             materialize_character_references(package, self.flow.folder(self.pid), Path(self.temp.name) / 'work')
 
+    def test_character_media_rejects_missing_or_out_of_sync_design_package(self):
+        import server
+        state = {
+            'planApproved': True,
+            'plan': {'characters': [{'name': 'Little Red', 'visualCues': 'Red hood'}]},
+            'contract': {'artifacts': {'visualPackage': {'status': 'missing', 'package': {'characters': []}}}},
+        }
+        with self.assertRaisesRegex(ValueError, '还没有可审阅的角色设定'):
+            server.require_cast_design_package(state)
+        state['plan'] = {'characters': [{'name': 'Little Red', 'visualCues': 'Red hood'}], 'chapters': [{'title': 'The forest'}]}
+        state['intake'] = {'tier': 'picture'}
+        package = local_visual_package(state)
+        state['contract']['artifacts']['visualPackage'] = {'status': 'ready', 'package': package}
+        self.assertEqual(server.require_cast_design_package(state)['characters'][0]['name'], 'Little Red')
+        state['plan']['characters'].append({'name': 'Wolf', 'visualCues': 'Grey fur'})
+        with self.assertRaisesRegex(ValueError, '角色设定与当前故事不一致'):
+            server.require_cast_design_package(state)
+
     def test_picture_visual_approval_requires_selected_character_art(self):
         self.flow.update(self.pid, 'intake', {'intake': {
             'source': 'Little Red Riding Hood', 'tier': 'picture', 'language': 'en', 'engine': 'edge',
@@ -285,8 +497,60 @@ class WorkflowTest(unittest.TestCase):
         image_id = save_character_image(self.flow.folder(self.pid), b'\x89PNG\r\n\x1a\nreference', '.png')
         package['characters'][0].update(conceptCandidates=[image_id], selectedConcept=image_id)
         self.flow.update(self.pid, 'visual-edit', {'visualPackage': package})
+
+        with self.assertRaisesRegex(ValueError, '逐个确认角色造型'):
+            self.flow.update(self.pid, 'approve-visual', {})
+
+        self.flow.update(self.pid, 'confirm-character-design', {'characterName': 'Red'})
         approved = self.flow.update(self.pid, 'approve-visual', {})
         self.assertEqual(approved['contract']['artifacts']['visualPackage']['status'], 'approved')
+
+    def test_picture_visual_approval_requires_every_story_character_to_be_confirmed(self):
+        self.flow.update(self.pid, 'intake', {'intake': {
+            'source': 'Little Red Riding Hood', 'tier': 'picture', 'language': 'en', 'engine': 'edge',
+        }})
+        self.flow.update(self.pid, 'plan', {'plan': {
+            'summary': 'Red meets the Wolf',
+            'characters': [
+                {'name': 'Red', 'role': 'protagonist', 'visualCues': 'Red hood'},
+                {'name': 'Wolf', 'role': 'antagonist', 'visualCues': 'Grey fur'},
+            ],
+            'chapters': [{'title': 'The path', 'narration': 'Red meets a wolf.', 'visual': 'They meet in the forest.'}],
+        }})
+        self.flow.update(self.pid, 'approve-plan', {})
+        package = local_visual_package(self.flow.read(self.pid))
+        for character in package['characters']:
+            image_id = save_character_image(self.flow.folder(self.pid), b'\x89PNG\r\n\x1a\n' + character['name'].encode(), '.png')
+            character.update(conceptCandidates=[image_id], selectedConcept=image_id)
+        self.flow.update(self.pid, 'visual', {'visualPackage': package})
+        self.flow.update(self.pid, 'confirm-character-design', {'characterName': 'Red'})
+
+        with self.assertRaisesRegex(ValueError, 'Wolf'):
+            self.flow.update(self.pid, 'approve-visual', {})
+
+        self.flow.update(self.pid, 'confirm-character-design', {'characterName': 'Wolf'})
+        approved = self.flow.update(self.pid, 'approve-visual', {})
+        self.assertEqual(approved['contract']['artifacts']['visualPackage']['status'], 'approved')
+
+    def test_character_design_feedback_requires_known_story_character_and_persists(self):
+        self.flow.update(self.pid, 'intake', {'intake': {
+            'source': 'Little Red Riding Hood', 'tier': 'picture', 'language': 'en', 'engine': 'edge',
+        }})
+        self.flow.update(self.pid, 'plan', {'plan': {
+            'summary': 'Red walks through the forest',
+            'characters': [{'name': 'Red', 'role': 'protagonist', 'visualCues': 'Red hood'}],
+            'chapters': [{'title': 'The path', 'narration': 'Red walks.', 'visual': 'Red walks through the forest.'}],
+        }})
+        self.flow.update(self.pid, 'approve-plan', {})
+        self.flow.update(self.pid, 'visual', {'visualPackage': local_visual_package(self.flow.read(self.pid))})
+
+        with self.assertRaisesRegex(ValueError, '当前故事中的角色'):
+            self.flow.update(self.pid, 'character-design-feedback', {'characterName': 'Wolf', 'feedback': 'Make the coat blue'})
+
+        updated = self.flow.update(self.pid, 'character-design-feedback', {'characterName': 'Red', 'feedback': 'Make the cloak dark red'})
+        character = updated['contract']['artifacts']['visualPackage']['package']['characters'][0]
+        self.assertEqual(character['designStatus'], 'changes_requested')
+        self.assertEqual(character['designFeedback'], 'Make the cloak dark red')
 
     def test_picture_character_reference_must_exist_before_approval(self):
         with self.assertRaisesRegex(ValueError, '选择或上传一张形象参考图'):

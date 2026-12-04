@@ -40,13 +40,31 @@ load_project_env()
 
 from projects import ProjectStore
 from workflow import Workflow
-from workflow_contract import set_artifact
+from workflow_contract import set_artifact, validate_visual_package
 from audio_alignment import align_audio
 from character_concepts import concept_mime, concept_path, generate_character_concepts, save_character_image
 
 STORE = ProjectStore(Path.home() / '.papermorph-studio' / 'projects')
 FLOW = Workflow(STORE)
 UPLOAD = re.compile(r'^[0-9a-f]{24}\.(?:png|jpg|jpeg|webp|mp3|wav|m4a)$')
+
+
+def require_cast_design_package(state):
+    """Return a usable cast package only when it matches the approved story."""
+    if not state.get('planApproved'):
+        raise ValueError('请先确认故事包，再生成或上传角色定型图')
+    plan = state.get('plan') or {}
+    characters = plan.get('characters') or []
+    if not characters:
+        raise ValueError('当前故事没有已确认的人物，无法制作人物定型图')
+    artifact = (state.get('contract') or {}).get('artifacts', {}).get('visualPackage') or {}
+    package = artifact.get('package')
+    if artifact.get('status') not in ('ready', 'approved') or not isinstance(package, dict):
+        raise ValueError('当前故事还没有可审阅的角色设定，请先生成角色造型基础')
+    try:
+        return validate_visual_package(package, characters)
+    except (TypeError, ValueError) as exc:
+        raise ValueError('角色设定与当前故事不一致，请重新生成角色造型基础：' + str(exc)) from exc
 
 
 def _zip_tree(root, archive, prefix=''):
@@ -344,7 +362,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/character-image':
                 character_name = data.get('characterName')
                 state = FLOW.read(project['id'])
-                package = state.get('contract', {}).get('artifacts', {}).get('visualPackage', {}).get('package') or {}
+                package = require_cast_design_package(state)
                 if not isinstance(character_name, str) or not any(item.get('name') == character_name for item in package.get('characters', [])):
                     raise ValueError('角色不属于当前项目，请刷新页面后重试')
                 raw = base64.b64decode(data.get('data', ''), validate=True)
@@ -354,22 +372,31 @@ class Handler(BaseHTTPRequestHandler):
                 character = next(item for item in updated['characters'] if item.get('name') == character_name)
                 character['conceptCandidates'] = list(dict.fromkeys([*(character.get('conceptCandidates') or []), image_id]))[-12:]
                 character['selectedConcept'] = image_id
+                character['designStatus'] = 'pending'
                 return self.respond(200, FLOW.update(project['id'], 'visual-edit', {'visualPackage': updated}))
             if path == '/api/character-concepts':
                 state = FLOW.read(project['id'])
                 artifact = state.get('contract', {}).get('artifacts', {}).get('visualPackage', {})
-                package = artifact.get('package') or {}
+                package = require_cast_design_package(state)
                 character_name = data.get('characterName')
                 character = next((item for item in package.get('characters', []) if item.get('name') == character_name), None)
                 if not character:
                     raise ValueError('角色不属于当前项目，请刷新页面后重试')
+                feedback = data.get('feedback', '')
+                if feedback:
+                    state = FLOW.update(project['id'], 'character-design-feedback', {
+                        'characterName': character_name, 'feedback': feedback,
+                    })
+                    package = state['contract']['artifacts']['visualPackage']['package']
+                    character = next(item for item in package['characters'] if item['name'] == character_name)
                 image_ids = generate_character_concepts(
-                    FLOW.folder(project['id']), character, package.get('style', ''),
+                    FLOW.folder(project['id']), character, package.get('style', ''), feedback=feedback,
                 )
                 updated = json.loads(json.dumps(package))
                 target = next(item for item in updated['characters'] if item['name'] == character_name)
                 candidates = list(target.get('conceptCandidates') or [])
                 target['conceptCandidates'] = (candidates + image_ids)[-12:]
+                target['designStatus'] = 'changes_requested' if feedback else 'pending'
                 result = FLOW.update(project['id'], 'visual-edit', {'visualPackage': updated})
                 return self.respond(200, result)
             if path == '/api/workflow-audio-batch':
@@ -499,7 +526,7 @@ class Handler(BaseHTTPRequestHandler):
                 target_meta.write_text(json.dumps({'text': narration, 'timing': timing}, ensure_ascii=False), encoding='utf-8')
                 return self.respond(200, FLOW.update(project['id'], 'chapter-audio', {'chapterIndex': index}))
             if path == '/api/job':
-                return self.respond(200, FLOW.start(project['id'], data.get('kind'), data.get('feedback', ''), data.get('feedbackImages', [])))
+                return self.respond(200, FLOW.start(project['id'], data.get('kind'), data.get('feedback', ''), data.get('feedbackImages', []), data.get('returnStage')))
             if path == '/api/generated-export':
                 state = FLOW.read(project['id'])
                 if not state.get('artifactApproved') or state.get('job', {}).get('status') != 'succeeded':
