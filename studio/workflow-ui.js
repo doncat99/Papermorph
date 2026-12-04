@@ -229,12 +229,11 @@ function renderCast(running) {
     const card=document.createElement('article');card.className='plan-character';
     const head=document.createElement('div');head.className='plan-chapter-head';
     const name=document.createElement('h4');name.textContent=`${t('plan.character')} ${index+1}`;
-    const remove=document.createElement('button');remove.type='button';remove.className='text-button';remove.textContent=t('plan.remove');remove.disabled=running||busy;remove.onclick=()=>{planDraft.characters.splice(index,1);root.dataset.version='';renderWorkflow();};head.append(name,remove);card.append(head);
-    field(card,'plan.characterName',character.name,value=>character.name=value,1);
-    field(card,'plan.characterRole',character.role,value=>character.role=value,2);
-    field(card,'plan.characterCues',character.visualCues,value=>character.visualCues=value,2);cast.append(card);
+    head.append(name);card.append(head);
+    const identity=document.createElement('p');identity.className='plan-character-identity';identity.textContent=`${character.name} · ${character.role}`;card.append(identity);
+    const cues=document.createElement('p');cues.className='help';cues.textContent=character.visualCues||'';card.append(cues);
   });
-  const add=document.createElement('button');add.type='button';add.className='quiet';add.textContent=t('plan.addCharacter');add.disabled=running||busy;add.onclick=()=>{planDraft.characters.push({name:'',role:'',visualCues:''});root.dataset.version='';renderWorkflow();};cast.append(add);root.append(cast);
+  const guidance=document.createElement('p');guidance.className='help';guidance.textContent=t('cast.storyAuthority');cast.append(guidance);root.append(cast);
   const scenes=document.createElement('section');scenes.className='plan-cast-scenes';
   const scenesTitle=document.createElement('h3');scenesTitle.textContent=t('cast.scenes');
   const scenesHint=document.createElement('p');scenesHint.className='help';scenesHint.textContent=t('cast.scenesHint');scenes.append(scenesTitle,scenesHint);

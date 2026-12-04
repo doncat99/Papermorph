@@ -181,7 +181,7 @@ class WorkflowTest(unittest.TestCase):
         }})
         original_plan = {
             'summary': 'A short retelling',
-            'chapters': [{'title': 'The forest', 'narration': 'She walks into the forest.', 'visual': 'A red hood enters the trees.'}],
+            'chapters': [{'title': 'The forest', 'narration': 'Little Red Riding Hood meets the Wolf in the forest.', 'visual': 'Little Red Riding Hood and the Wolf meet among the trees.'}],
         }
         state = self.flow.read(self.pid)
         state.update(plan=original_plan, planApproved=True)
@@ -211,6 +211,21 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(recovered['contract']['stage'], 'story')
         self.assertEqual(recovered['contract']['artifacts']['visualPackage']['status'], 'missing')
         self.assertEqual(recovered['job']['status'], 'succeeded')
+
+    def test_plan_save_cannot_add_characters_outside_story_regeneration(self):
+        self.flow.update(self.pid, 'intake', {'intake': {
+            'source': 'A short story', 'tier': 'picture', 'language': 'en', 'engine': 'edge',
+        }})
+        plan = {'summary': 'A short story', 'characters': [
+            {'name': 'Mira', 'role': 'protagonist', 'visualCues': 'Blue coat'},
+        ], 'chapters': [{'title': 'The walk', 'narration': 'Mira walks home.', 'visual': 'Mira walks down a path.'}]}
+        self.flow.update(self.pid, 'plan', {'plan': plan})
+        changed = {**plan, 'characters': plan['characters'] + [
+            {'name': 'Fox', 'role': 'friend', 'visualCues': 'Orange fur'},
+        ]}
+
+        with self.assertRaisesRegex(ValueError, '人物名单由故事方案生成'):
+            self.flow.update(self.pid, 'plan', {'plan': changed})
 
     def test_character_choices_survive_visual_package_regeneration(self):
         old = local_visual_package({'plan': {'characters': [
