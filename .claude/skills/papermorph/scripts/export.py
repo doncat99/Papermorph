@@ -53,6 +53,7 @@ import level as lv
 END_SECONDS = 4
 PEAK = -1.5   # true-peak ceiling of a levelled mix, dBTP
 BED_OVERLAP = .5   # as the engine's: a looping bed's next lay starts this long before the last one ends
+DURATION_OVERRUN_TOLERANCE = 1.0
 FLAT = '#frame { border-radius: 0 !important; box-shadow: none !important; }'   # square corners in the video
 
 END_CARD = """([link, asks]) => {
@@ -71,6 +72,11 @@ END_CARD = """([link, asks]) => {
 
 
 RATE = 44100
+
+
+def narration_timeline_overrun(end, pre, voice_duration):
+    """Return excess beyond narration and Papermorph's ordinary end hold."""
+    return end - pre - voice_duration - .6
 
 
 def rtl_letter(c):
@@ -225,6 +231,15 @@ async def main(a):
                 if bid == beats[0][1]: print('warning: the page\'s engine has no captionCues (older than engine-v2.14): '
                                                   'the .srt keeps each sentence whole; sync the engine (engine.py) for short pieces', flush=True)
                 C = T['cues']
+            pre = info['beats'][i]['pre']
+            # Refuse to export a narrated shot padded by an animation or minDur.
+            # Studio also checks this at production time; the exporter is the
+            # final guard for books made outside Studio or with stale evidence.
+            if not T.get('silent'):
+                overrun = narration_timeline_overrun(end, pre, T['dur'])
+                if overrun > DURATION_OVERRUN_TOLERANCE:
+                    sys.exit(f'{bid}: video timeline ends {overrun:.2f}s after narration plus Papermorph\'s 0.6s hold; '
+                             'shorten the animation or remove the unexplained minDur before exporting')
             if T.get('silent'): silent.add(bid)   # { dur } in the beat's fourth slot: no clip, its sound is silence
             cut = info['beats'][i]['video']
             if isinstance(cut, (int, float)) and not isinstance(cut, bool): end = min(end, cut)
@@ -235,7 +250,6 @@ async def main(a):
             for e in await pg.evaluate(SFX_JS):
                 if e not in info['sfx']:
                     info['sfx'].append(e)
-            pre = info['beats'][i]['pre']
             # frames counted on the running clock, so rounding never drifts the picture away from the sound
             count = round((offset + end) * a.fps) - round(offset * a.fps)
             lengths.append(end); starts.append(offset); counts.append(count)

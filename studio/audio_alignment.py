@@ -41,7 +41,8 @@ def _normalize(payload, duration, method):
 
 
 def _align_whisper(audio_path, text, duration):
-    executable = shutil.which('whisper')
+    local_whisper = Path(__file__).resolve().parent.parent / '.venv' / 'bin' / 'whisper'
+    executable = shutil.which('whisper') or (str(local_whisper) if local_whisper.is_file() else None)
     if not executable:
         raise ValueError('没有可用的录音文本对齐器。请配置 PAPERMORPH_AUDIO_ALIGNER_COMMAND，或安装 Whisper 适配器。')
     with tempfile.TemporaryDirectory() as temp:
@@ -89,7 +90,9 @@ def align_audio(audio_path, text, duration):
     if not _words(text):
         return {'dur': round(duration, 3), 'marks': {}, 'cues': [], 'words': [],
                 'alignment': 'aligned', 'method': 'empty'}
-    adapter = os.environ.get('PAPERMORPH_AUDIO_ALIGNER', 'whisper').strip().lower()
+    adapter = os.environ.get('PAPERMORPH_AUDIO_ALIGNER', '').strip().lower()
+    if not adapter:
+        adapter = 'command' if os.environ.get('PAPERMORPH_AUDIO_ALIGNER_COMMAND', '').strip() else 'whisper'
     if adapter == 'whisper':
         return _align_whisper(audio_path, text, duration)
     if adapter == 'command':

@@ -1,5 +1,6 @@
 'use strict';
 let workflow = null;
+let jobActivity = null;
 let workflowDirty = false;
 let editorMode = false;
 let flowStage = 'intake';
@@ -15,6 +16,9 @@ let visualDraft = null;
 let visualTabProject = null;
 let visualConfirmed = new Set();
 let visualSetIndex = 0;
+let animaticEngineChoice = '';
+let animaticEngineProject = null;
+let animaticReplaceAll = false;
 const visualTabs = [
   {key:'style', label:'visual.style'},
   {key:'characters', label:'visual.characters'},
@@ -150,14 +154,18 @@ const jobLabels = {running:'job.running', succeeded:'job.succeeded', failed:'job
 
 function defaultStage() {
   const job=workflow?.job||{};
-  if(job.status==='running'||['failed','interrupted','cancelled'].includes(job.status)) return 'production';
+  const activeJob=['running','failed','interrupted','cancelled'].includes(job.status);
+  if(activeJob&&job.kind==='cast') return 'cast';
+  if(activeJob&&job.kind==='plan') return 'plan';
+  if(activeJob&&job.kind==='visual') return 'visual';
+  if(activeJob) return 'production';
   const contractStage=workflow?.contract?.stage;
   if(contractStage==='delivery') return 'delivery';
   if(contractStage==='review') return 'review';
   if(contractStage==='production') return 'production';
   if(contractStage==='animatic') return 'animatic';
-  if(contractStage==='visual') return 'visual';
-  if(contractStage==='story') return 'plan';
+  if(contractStage==='visual') return workflow?.planApproved&&artifactStatus('visualPackage').status==='missing'?'cast':'visual';
+  if(contractStage==='story') return workflow?.planApproved?'cast':'plan';
   if(workflow?.artifact && job.kind!=='plan') return 'review';
   return workflow?.plan?'plan':'intake';
 }
@@ -185,13 +193,12 @@ function renderPlan(running) {
         const header=document.createElement('div');header.className='plan-chapter-head';header.append(heading,remove);section.append(header);
         field(section,'plan.chapterTitle',chapter.title,value=>chapter.title=value,1);
         field(section,'plan.narration',chapter.narration,value=>chapter.narration=value,5);
-        field(section,'plan.visual',chapter.visual,value=>chapter.visual=value,5);
         $('plan-content').append(section);
       });
     }
     renderedPlan=version;
   }
-  $('plan-content').querySelectorAll('textarea,button').forEach(el=>el.disabled=running||busy||(el.tagName==='BUTTON'&&planDraft?.chapters.length===1));
+  $('plan-content').querySelectorAll('textarea,button').forEach(el=>el.disabled=running||busy||(el.dataset.characterRemove==='true'&&planDraft?.characters.length===1)||(el.dataset.chapterRemove==='true'&&planDraft?.chapters.length===1));
   $('plan-tools').hidden=!planDraft;
   $('plan-save-state').textContent=t(planDirty?'plan.unsaved':workflow.planApproved?'plan.approved':'plan.savedWaiting');
   $('save-plan').disabled=!planDraft||!planDirty||running||busy;
@@ -199,12 +206,70 @@ function renderPlan(running) {
   $('plan-feedback').disabled=running||busy;
   $('retry-plan').textContent=t($('plan-feedback').value.trim()?'plan.revise':'action.regenerate');
 }
+function renderCast(running) {
+  const root=$('cast-content');
+  const version=()=>JSON.stringify(planDraft?.characters)+JSON.stringify(planDraft?.chapters?.map(chapter=>[chapter.title,chapter.visual]));
+  if(root.dataset.version===version())return;
+  root.dataset.version=version();
+  root.replaceChildren();
+  if(!planDraft){const empty=document.createElement('p');empty.className='flow-empty';empty.textContent=t('plan.empty');root.append(empty);return;}
+  planDraft.characters ||= [];
+  const field=(parent,label,value,change,rows=2)=>{const el=document.createElement('label'),input=document.createElement('textarea');el.textContent=t(label);input.value=value||'';input.rows=rows;input.maxLength=20000;input.disabled=running||busy;input.oninput=()=>{change(input.value);root.dataset.version=version();updatePlanDraft();};el.append(input);parent.append(el);};
+  const cast=document.createElement('section');cast.className='plan-cast';
+  const heading=document.createElement('div');heading.className='plan-section-head';
+  const title=document.createElement('h3');title.textContent=t('cast.people');
+  const hint=document.createElement('p');hint.className='help';hint.textContent=t('cast.peopleHint');heading.append(title,hint);cast.append(heading);
+  if(workflow.intake?.tier==='picture'&&!planDraft.characters.length){
+    const repair=document.createElement('aside');repair.className='plan-cast-repair';repair.setAttribute('role','status');
+    const message=document.createElement('p');message.textContent=t('cast.castMissing');
+    const recover=document.createElement('button');recover.type='button';recover.className='quiet';recover.textContent=t('cast.recover');recover.disabled=running||busy||!workflow.plan;
+    recover.onclick=()=>flowWork(async()=>{await savePlan();await startJob('cast');});repair.append(message,recover);cast.append(repair);
+  }
+  planDraft.characters.forEach((character,index)=>{
+    const card=document.createElement('article');card.className='plan-character';
+    const head=document.createElement('div');head.className='plan-chapter-head';
+    const name=document.createElement('h4');name.textContent=`${t('plan.character')} ${index+1}`;
+    const remove=document.createElement('button');remove.type='button';remove.className='text-button';remove.textContent=t('plan.remove');remove.disabled=running||busy;remove.onclick=()=>{planDraft.characters.splice(index,1);root.dataset.version='';renderWorkflow();};head.append(name,remove);card.append(head);
+    field(card,'plan.characterName',character.name,value=>character.name=value,1);
+    field(card,'plan.characterRole',character.role,value=>character.role=value,2);
+    field(card,'plan.characterCues',character.visualCues,value=>character.visualCues=value,2);cast.append(card);
+  });
+  const add=document.createElement('button');add.type='button';add.className='quiet';add.textContent=t('plan.addCharacter');add.disabled=running||busy;add.onclick=()=>{planDraft.characters.push({name:'',role:'',visualCues:''});root.dataset.version='';renderWorkflow();};cast.append(add);root.append(cast);
+  const scenes=document.createElement('section');scenes.className='plan-cast-scenes';
+  const scenesTitle=document.createElement('h3');scenesTitle.textContent=t('cast.scenes');
+  const scenesHint=document.createElement('p');scenesHint.className='help';scenesHint.textContent=t('cast.scenesHint');scenes.append(scenesTitle,scenesHint);
+  planDraft.chapters.forEach((chapter,index)=>{const article=document.createElement('article');article.className='plan-chapter';const head=document.createElement('div');head.className='plan-chapter-head';const h=document.createElement('h3');h.textContent=`${index+1} · ${chapter.title||t('plan.newChapter')}`;head.append(h);article.append(head);field(article,'plan.visual',chapter.visual,value=>chapter.visual=value,4);scenes.append(article);});
+  root.append(scenes);
+}
 async function savePlan() {
   if(!planDirty)return;
   const next=await api('/api/workflow',{projectId:project.id,action:'plan',plan:planDraft});
   workflow=next;planDirty=false;renderedPlan=null;renderWorkflow();$('save-state').textContent=t('plan.saved');
 }
-function showStage(stage) {flowStage=stage;renderWorkflow();}
+function showStage(stage) {
+  // A picture-book visual package is built from the approved story cast. Do
+  // not let the stage navigation bypass that contract and show a misleading
+  // generic "Narrative subjects" placeholder.
+  const tier=workflow?.intake?.tier;
+  const characters=workflow?.plan?.characters;
+  if(stage==='cast'&&!workflow?.plan) {flowStage='plan';renderWorkflow();notify(t('cast.planRequired'),true);return;}
+  if(stage==='cast'&&workflow?.plan&&!workflow.planApproved) {flowStage='plan';renderWorkflow();notify(t('cast.storyApprovalRequired'),true);return;}
+  if(['visual','animatic','production','review','delivery'].includes(stage)) {
+    if(!workflow?.plan || !workflow.planApproved || (tier==='picture' && (!Array.isArray(characters)||!characters.length))) {
+      flowStage='cast';
+      renderWorkflow();
+      notify(t('cast.requiredBeforeVisual'),true);
+      return;
+    }
+  }
+  if(['animatic','production','review','delivery'].includes(stage) && artifactStatus('visualPackage').status!=='approved') {
+    flowStage='visual';
+    renderWorkflow();
+    notify(t('visual.approvalRequiredBeforeNext'),true);
+    return;
+  }
+  flowStage=stage;renderWorkflow();
+}
 function displayValue(value) {
   if(value == null || value === '') return '';
   if(typeof value === 'string') return value;
@@ -338,7 +403,7 @@ function renderLayerEditor(layers, editable=false) {
   });
   refreshLayerEditor(list); return list;
 }
-function renderVisualCollection(value, kind, editable=false) {
+function renderVisualCollection(value, kind, editable=false, running=false) {
   const wrapper=document.createElement('div'); wrapper.className='visual-card-grid';
   const items=Array.isArray(value) ? value : value && typeof value==='object' ? [value] : [];
   const visibleItems=editable&&kind==='sets'&&items.length ? [items[Math.min(visualSetIndex,items.length-1)]] : items;
@@ -348,13 +413,72 @@ function renderVisualCollection(value, kind, editable=false) {
     if(typeof item !== 'object' || item === null){wrapper.append(visualItem(`${t(`visual.${kind}`)} ${index+1}`, [['visual.value',item]]));return;}
     if(editable&&kind==='sets') wrapper.append(renderVisualSceneContext(item,actualIndex));
     const title=item.name || item.shot || item.id || `${t(`visual.${kind}`)} ${actualIndex+1}`;
-    const fields=Object.entries(item).filter(([key])=>!['name','shot','id','layers',...(editable&&kind==='sets'?['occlusion']:[])].includes(key)).map(([key,val])=>[visualFieldLabel(key),val]);
+    const fields=Object.entries(item).filter(([key])=>!['name','shot','id','layers','conceptCandidates','selectedConcept','imageReference','puppetType',...(editable&&kind==='sets'?['occlusion']:[])].includes(key)).map(([key,val])=>[visualFieldLabel(key),val]);
     const card=visualItem(title,fields);
+    // Every editable list item must own its index. Without this binding,
+    // collectVisualPackage() silently drops character design and puppet-type
+    // edits because only set cards used to be tagged with their list path.
+    if(editable) {
+      card.dataset.visualKind=kind;
+      card.dataset.visualIndex=String(actualIndex);
+    }
     card.querySelectorAll('.visual-field dd').forEach((detail, fieldIndex)=>{ const key=Object.keys(item).filter(key=>!['name','shot','id','layers'].includes(key))[fieldIndex]; detail.dataset.visualKey=key; });
     card.querySelectorAll('.visual-field dd').forEach(detail=>{
       const key=detail.dataset.visualKey;
       if(VISUAL_OPTIONS[key]) renderSelectedVisualChoice(detail,key,item[key]);
     });
+    if(kind==='characters') {
+      const storyCharacter=(workflow?.plan?.characters||[]).find(character=>character.name===item.name)||{};
+      const context=document.createElement('p');context.className='visual-character-context';
+      context.textContent=[storyCharacter.role,storyCharacter.visualCues].filter(Boolean).join(' · ');
+      if(context.textContent) card.insertBefore(context,card.querySelector('.visual-fields'));
+      card.classList.add('visual-character-editor');
+      const typeSection=document.createElement('section');typeSection.className='character-puppet-types';
+      const typeHeading=document.createElement('div');typeHeading.className='character-concepts-heading';
+      const typeTitle=document.createElement('strong');typeTitle.textContent=t('visual.puppetTypes');
+      const typeHint=document.createElement('span');typeHint.textContent=t('visual.puppetTypesHint');typeHeading.append(typeTitle,typeHint);typeSection.append(typeHeading);
+      const typeGrid=document.createElement('div');typeGrid.className='puppet-type-grid';
+      for(const type of ['figurePuppet','kidPuppet','beast','bitmap','lifted']) {
+        const option=document.createElement('label');option.className='puppet-type-option'+(item.puppetType===type?' selected':'');
+        const radio=document.createElement('input');radio.type='radio';radio.name=`puppet-type-${actualIndex}`;radio.value=type;radio.checked=(item.puppetType||'figurePuppet')===type;radio.disabled=!editable||running||busy;radio.dataset.visualField='puppetType';
+        const mark=document.createElement('span');mark.className=`puppet-type-mark ${type}`;mark.setAttribute('aria-hidden','true');
+        const copy=document.createElement('span');copy.className='puppet-type-copy';
+        const name=document.createElement('strong');name.textContent=t(`visual.puppet.${type}.title`);
+        const description=document.createElement('small');description.textContent=t(`visual.puppet.${type}.description`);
+        copy.append(name,description);option.append(radio,mark,copy);typeGrid.append(option);
+      }
+      typeSection.append(typeGrid);card.insertBefore(typeSection,card.querySelector('.visual-fields'));
+      const concepts=document.createElement('section');concepts.className='character-concepts';
+      const conceptsHeading=document.createElement('div');conceptsHeading.className='character-concepts-heading';
+      const conceptsTitle=document.createElement('strong');conceptsTitle.textContent=t('visual.characterConcepts');
+      const conceptsHint=document.createElement('span');conceptsHint.textContent=t(item.conceptCandidates?.length?'visual.characterConceptsHint':'visual.characterConceptsEmpty');
+      conceptsHeading.append(conceptsTitle,conceptsHint);concepts.append(conceptsHeading);
+      const candidates=document.createElement('div');candidates.className='character-concept-grid';
+      for(const imageId of item.conceptCandidates||[]) {
+        const label=document.createElement('label');label.className='character-concept-option'+(item.selectedConcept===imageId?' selected':'');
+        const image=document.createElement('img');image.src=`/api/workflow-concept/${project.id}/${imageId}`;image.alt=t('visual.characterConceptAlt',{name:item.name});image.loading='lazy';
+        const radio=document.createElement('input');radio.type='radio';radio.name=`character-concept-${actualIndex}`;radio.value=imageId;radio.checked=item.selectedConcept===imageId;radio.dataset.characterConcept=item.name;radio.dataset.conceptId=imageId;radio.disabled=running||busy;
+        const caption=document.createElement('span');caption.textContent=item.selectedConcept===imageId?t('visual.characterSelected'):t('visual.characterChoose');
+        label.append(image,radio,caption);candidates.append(label);
+      }
+      concepts.append(candidates);
+      const generate=document.createElement('button');generate.type='button';generate.className='button secondary character-concept-generate';generate.dataset.generateCharacterConcept=item.name;generate.disabled=running||busy||!artifactStatus('visualPackage').package;
+      generate.textContent=t(item.conceptCandidates?.length?'visual.characterRegenerate':'visual.characterGenerate');concepts.append(generate);
+      const upload=document.createElement('button');upload.type='button';upload.className='button secondary character-image-upload';upload.textContent=t('visual.characterUpload');upload.disabled=running||busy;upload.onclick=()=>uploadInput.click();
+      const uploadInput=document.createElement('input');uploadInput.type='file';uploadInput.accept='image/png,image/jpeg,image/webp';uploadInput.hidden=true;uploadInput.setAttribute('aria-label',t('visual.characterUploadLabel',{name:item.name}));
+      uploadInput.onchange=event=>{const file=event.target.files?.[0];if(!file)return;flowWork(async()=>{if(file.size>15_000_000)throw new Error(t('visual.characterUploadTooLarge'));if(visualEditMode){const visualPackage=collectVisualPackage();workflow=await api('/api/workflow',{projectId:project.id,action:'visual-edit',visualPackage});visualDraft=visualPackage;}workflow=await api('/api/character-image',{projectId:project.id,characterName:item.name,name:file.name,data:await fileData(file)});visualDraft=visualEditMode?structuredClone(artifactStatus('visualPackage').package):null;notify(t('visual.characterUploaded',{name:item.name}));}).finally(()=>{uploadInput.value='';});};
+      const controls=document.createElement('div');controls.className='character-image-actions';controls.append(upload,uploadInput);concepts.append(controls);
+      card.insertBefore(concepts,card.querySelector('.visual-fields'));
+    }
+    if(editable&&kind==='characters') {
+      card.querySelectorAll('.visual-field dd').forEach(detail=>{
+        const key=detail.dataset.visualKey;
+        if(!['appearance','frontView','sideView','palette','costume','continuity'].includes(key)) return;
+        const input=document.createElement('textarea');input.className='visual-editable-field';input.rows=key==='appearance'||key==='continuity'?3:2;
+        input.value=typeof item[key]==='string'?item[key]:'';input.maxLength=3000;input.dataset.visualField=key;
+        detail.replaceWith(input);
+      });
+    }
     if(editable&&kind==='sets') {
       card.classList.add('visual-set-editor');
       card.querySelector('h4')?.remove();
@@ -386,7 +510,7 @@ function renderVisualCollection(value, kind, editable=false) {
   if(!items.length){const empty=document.createElement('p');empty.className='visual-muted';empty.textContent=t(`visual.${kind}Missing`);wrapper.append(empty);}
   return wrapper;
 }
-function renderVisualSection(title, value, kind, editable=false) {
+function renderVisualSection(title, value, kind, editable=false, running=false) {
   const card=document.createElement('article'); card.className=`package-card visual-package-card visual-package-${kind}`;
   const heading=document.createElement('h3'); heading.textContent=title; card.append(heading);
   if(kind==='style') {
@@ -428,14 +552,14 @@ function renderVisualSection(title, value, kind, editable=false) {
       card.append(selected);
     }
   }
-  else if(kind==='cameraRules') card.append(renderVisualCollection(value,'camera',editable));
+  else if(kind==='cameraRules') card.append(renderVisualCollection(value,'camera',editable,running));
   else {
     if(editable&&kind==='sets'&&Array.isArray(value)&&value.length>1){
       const selector=document.createElement('div'); selector.className='visual-scene-selector';
       value.forEach((item,index)=>{const active=index===Math.min(visualSetIndex,value.length-1);const button=document.createElement('button');button.type='button';button.className='visual-scene-tab'+(active?' active':'');button.setAttribute('aria-current',active?'step':'false');button.setAttribute('aria-pressed',String(active));button.textContent=`${String(index+1).padStart(2,'0')} · ${item.name||item.shot||t('visual.set.scene')+' '+(index+1)}`;button.onclick=()=>{const scroller=document.scrollingElement;const pageY=scroller?.scrollTop||0;const previousSelector=$('visual-content').querySelector('.visual-scene-selector');const horizontalPosition=previousSelector?.scrollLeft||0;visualDraft=collectVisualPackage();visualSetIndex=index;renderWorkflow();requestAnimationFrame(()=>requestAnimationFrame(()=>{const nextSelector=$('visual-content').querySelector('.visual-scene-selector');const selected=nextSelector?.querySelector('.visual-scene-tab.active');if(nextSelector&&selected){nextSelector.scrollLeft=horizontalPosition;const selectorRect=nextSelector.getBoundingClientRect();const selectedRect=selected.getBoundingClientRect();if(selectedRect.left<selectorRect.left+4)nextSelector.scrollLeft-=selectorRect.left+4-selectedRect.left;else if(selectedRect.right>selectorRect.right-4)nextSelector.scrollLeft+=selectedRect.right-(selectorRect.right-4);selected.focus({preventScroll:true});}if(scroller)scroller.scrollTop=pageY;}));};selector.append(button);});
       card.append(selector);
     }
-    card.append(renderVisualCollection(value,kind,editable));
+    card.append(renderVisualCollection(value,kind,editable,running));
   }
   if(editable && kind!=='style' && kind!=='sound') {
     const sourceItems=Array.isArray(value)?value:[];
@@ -479,6 +603,21 @@ function renderVisualStage(running) {
   else if(artifact.status==='failed'){ state.textContent=(t('visual.failed')+' · '+(artifact.error||workflow.job?.error||'')); state.className='stage-state error'; }
   else { state.textContent=t('visual.waiting'); state.className='stage-state'; }
   const plan=workflow.plan;
+  const castMissing=workflow.intake?.tier==='picture' && (!Array.isArray(plan?.characters)||!plan.characters.length);
+  if(castMissing) {
+    const block=document.createElement('aside');
+    block.className='stage-blocker visual-cast-blocker';
+    block.setAttribute('role','alert');
+    const title=document.createElement('strong');title.textContent=t('visual.castRequiredTitle');
+    const copy=document.createElement('p');copy.textContent=t('visual.castRequiredCopy');
+    const back=document.createElement('button');back.type='button';back.className='button primary';back.textContent=t('visual.castRequiredAction');
+    back.onclick=()=>{flowStage='plan';renderWorkflow();};
+    block.append(title,copy,back);content.append(block);
+    $('visual-approve').disabled=true;$('visual-edit').disabled=true;$('visual-generate').disabled=true;
+    $('visual-retry').hidden=true;$('visual-request').disabled=true;$('visual-feedback').disabled=true;$('visual-feedback-scope').disabled=true;
+    $('visual-review-panel').hidden=true;
+    return;
+  }
   const fallback=plan?.summary ? t('visual.fromPlan') : t('visual.noPlan');
   const values=visualDraft || packageData || {};
   const editable=visualEditMode && !!packageData && !running;
@@ -493,7 +632,7 @@ function renderVisualStage(running) {
   $('visual-step-meta').textContent=t('visual.step',{current:currentIndex+1,total:visualTabs.length,title:t(visualTabs[currentIndex].label)});
   const tab=visualTabs[currentIndex];
   const value=tab.key==='style' ? (values.style || fallback) : tab.key==='sound' ? (values.sound || workflow.intake?.music) : values[tab.key];
-  content.append(renderVisualSection(t(tab.label), value, tab.key, editable));
+  content.append(renderVisualSection(t(tab.label), value, tab.key, editable, running));
   // A restored project can already contain an approved package while its
   // explicit stage still says visual. Keep the CTA usable so the user can
   // advance the workflow; the server handles this action idempotently.
@@ -505,6 +644,13 @@ function renderVisualStage(running) {
   $('visual-request').disabled=running||busy||!packageData;
   $('visual-feedback').disabled=running||busy||!packageData;
   $('visual-feedback-scope').disabled=running||busy||!packageData;
+  const characterWrap=$('visual-feedback-character-wrap'), characterSelect=$('visual-feedback-character');
+  const characters=packageData?.characters||[];
+  const previousCharacter=characterSelect.value;
+  characterSelect.replaceChildren(...characters.map(character=>{const option=document.createElement('option');option.value=character.name;option.textContent=character.name;return option;}));
+  if(characters.some(character=>character.name===previousCharacter))characterSelect.value=previousCharacter;
+  characterWrap.hidden=$('visual-feedback-scope').value!=='characters'||!characters.length;
+  characterSelect.hidden=characterWrap.hidden;characterSelect.disabled=running||busy||!packageData;
   $('visual-edit').textContent=t(visualEditMode?'visual.cancelEdit':'visual.editPackage');
   $('visual-save').hidden=!visualEditMode;
   $('visual-previous').hidden=currentIndex<=0;
@@ -538,8 +684,9 @@ function collectVisualPackage() {
   return current;
 }
 function renderAnimaticStage(running) {
+  if(animaticEngineProject!==project?.id){animaticEngineProject=project?.id;animaticEngineChoice='';animaticReplaceAll=false;}
   const sound=artifactStatus('soundPackage'), animatic=artifactStatus('animatic');
-  const state=$('animatic-state'), blockers=$('animatic-blockers'), content=$('animatic-content'); content.replaceChildren(); blockers.hidden=true;
+  const state=$('animatic-state'), blockers=$('animatic-blockers'), content=$('animatic-content'), batch=$('animatic-batch'); content.replaceChildren(); batch.replaceChildren(); blockers.hidden=true;
   if(running && workflow.job?.kind==='animatic'){state.textContent=t('animatic.running');state.className='stage-state loading';}
   else if(running){state.textContent=t('animatic.otherJob');state.className='stage-state';}
   else if(animatic.status==='approved'){state.textContent=t('animatic.approved');state.className='stage-state ready';}
@@ -547,12 +694,50 @@ function renderAnimaticStage(running) {
   else {state.textContent=t('animatic.waiting');state.className='stage-state';blockers.hidden=false;blockers.textContent=t('animatic.blockedAlignment');}
   const chapters=workflow.plan?.chapters||[];
   if(!chapters.length){const empty=document.createElement('div');empty.className='flow-empty';empty.textContent=t('animatic.noScenes');content.append(empty);}
+  const language=workflow.intake?.language||'en';
+  if(language!=='en'&&animaticEngineChoice==='kokoro')animaticEngineChoice='';
+  const engine=document.createElement('select');engine.className='animatic-engine';engine.setAttribute('aria-label',t('animatic.engineLabel'));
+  const placeholder=document.createElement('option');placeholder.value='';placeholder.textContent=t('animatic.chooseEngine');engine.append(placeholder);
+  [['edge',t('animatic.edge')],['kokoro',t('animatic.kokoro')]].forEach(([value,label])=>{const option=document.createElement('option');option.value=value;option.textContent=label;engine.append(option);});
+  if(language!=='en')engine.querySelector('option[value="kokoro"]').disabled=true;
+  engine.value=animaticEngineChoice;
+  engine.onchange=()=>{animaticEngineChoice=engine.value;renderAnimaticStage(running);};
+  const scopeLabel=document.createElement('label');scopeLabel.className='animatic-batch-scope';
+  const replaceAll=document.createElement('input');replaceAll.type='checkbox';replaceAll.checked=animaticReplaceAll;
+  replaceAll.onchange=()=>{animaticReplaceAll=replaceAll.checked;renderAnimaticStage(running);};
+  const scopeCopy=document.createElement('span');scopeCopy.textContent=t('animatic.applyWholeBook');scopeLabel.append(replaceAll,scopeCopy);
+  const generateAll=document.createElement('button');generateAll.type='button';generateAll.className='primary';generateAll.textContent=t('animatic.generateAll');
+  const pendingCount=chapters.reduce((count,chapter,index)=>count+(chapter.narration?.trim()&&!workflow.chapterAudioStatus?.[index]?.audio?1:0),0);
+  const allNarratedCount=chapters.filter(chapter=>chapter.narration?.trim()).length;
+  const batchCount=animaticReplaceAll?allNarratedCount:pendingCount;
+  generateAll.textContent=t(animaticReplaceAll?'animatic.regenerateAll':'animatic.generateAll',{count:batchCount});
+  generateAll.disabled=running||busy||!engine.value||batchCount===0;
+  const batchStatus=document.createElement('span');batchStatus.id='animatic-batch-status';batchStatus.className='animatic-batch-status';batchStatus.setAttribute('role','status');
+  generateAll.onclick=()=>flowWork(async()=>{
+    $('animatic-batch-status').textContent=t('animatic.batchStarting',{count:batchCount});
+    workflow=await api('/api/workflow-audio-batch',{projectId:project.id,engine:animaticEngineChoice,replaceCompleted:animaticReplaceAll});
+    notify(t('animatic.batchDone',{count:batchCount}));
+  });
+  batch.append(engine,scopeLabel,generateAll,batchStatus);
   chapters.forEach((chapter,index)=>{
     const row=document.createElement('article');row.className='animatic-row';
     const number=document.createElement('span');number.className='animatic-number';number.textContent=String(index+1).padStart(2,'0');
     const copy=document.createElement('div');const title=document.createElement('h3');title.textContent=chapter.title;const narration=document.createElement('p');narration.textContent=chapter.narration;copy.append(title,narration);
-    const badges=document.createElement('div');badges.className='animatic-badges';['audio','captions','timing'].forEach(key=>{const badge=document.createElement('span');badge.className='status-badge '+(sound.status==='aligned'?'ready':'blocked');badge.textContent=t('animatic.'+key);badges.append(badge);});
-    row.append(number,copy,badges);content.append(row);
+    const chapterStatus=workflow.chapterAudioStatus?.[index]||{};
+    const controls=document.createElement('div');controls.className='animatic-controls';
+    const generate=document.createElement('button');generate.type='button';generate.className='quiet';generate.textContent=t('animatic.generate');generate.disabled=running||busy||!chapter.narration?.trim();
+    generate.disabled=generate.disabled||!animaticEngineChoice;
+    generate.onclick=()=>flowWork(async()=>{workflow=await api('/api/workflow-audio',{projectId:project.id,chapterIndex:index,engine:animaticEngineChoice});notify(t('animatic.generated',{chapter:index+1}));});
+    const upload=document.createElement('button');upload.type='button';upload.className='quiet';upload.textContent=t('animatic.upload');upload.disabled=running||busy||!chapter.narration?.trim();
+    const input=document.createElement('input');input.type='file';input.accept='.mp3,.wav,.m4a,audio/mpeg,audio/wav,audio/mp4';input.hidden=true;input.setAttribute('aria-label',t('animatic.uploadLabel',{chapter:index+1}));
+    upload.onclick=()=>input.click();
+    input.onchange=event=>{const file=event.target.files?.[0];if(!file)return;flowWork(async()=>{workflow=await api('/api/workflow-audio',{projectId:project.id,chapterIndex:index,name:file.name,data:await fileData(file)});notify(t('animatic.uploaded',{chapter:index+1}));}).finally(()=>{input.value='';});};
+    controls.append(generate,upload,input);
+    const badges=document.createElement('div');badges.className='animatic-badges';
+    ['audio','captions','timing'].forEach(key=>{const badge=document.createElement('span');badge.className='status-badge '+(chapterStatus[key]?'ready':'pending');badge.textContent=t('animatic.'+key)+(chapterStatus[key]?' · '+t('animatic.complete'):' · '+t('animatic.notStarted'));badges.append(badge);});
+    const statusLine=document.createElement('div');statusLine.className='animatic-row-status';statusLine.append(badges);
+    if(chapterStatus.audio){const player=document.createElement('audio');player.controls=true;player.preload='none';player.src=`/api/workflow-audio/${project.id}/${String(index+1).padStart(2,'0')}.mp3?v=${encodeURIComponent(chapterStatus.wordCount||0)}`;player.setAttribute('aria-label',t('animatic.listen',{chapter:index+1}));statusLine.append(player);}
+    row.append(number,copy,controls,statusLine);content.append(row);
   });
   $('animatic-preview').disabled=running||busy||sound.status!=='aligned'; $('animatic-approve').disabled=running||busy||sound.status!=='aligned';
 }
@@ -600,12 +785,35 @@ function renderWorkflow() {
   $('interaction-label').textContent=t(`interaction.${tier}.label`);$('flow-interaction').placeholder=t(`interaction.${tier}.hint`);
   $('plan-empty').hidden=!!workflow.plan;
   renderPlan(running);
+  renderCast(running);
   $('approve-plan').disabled=!workflow.plan||running||busy||workflowDirty;
+  $('cast-confirm').disabled=!planDraft||running||busy||workflowDirty||planDirty;
   $('retry-plan').disabled=running||busy||!Object.keys(workflow.intake).length;
   $('edit-direction').disabled=running||busy;
   $('production-status').textContent=t(running?(job.kind==='plan'?'job.planWorking':'job.produceWorking'):job.status==='succeeded'?(job.kind==='plan'?'job.planDone':'job.produceDone'):(jobLabels[job.status]||'job.awaitStart'));
   $('production-heading').textContent=t(job.kind==='plan'?'job.planHeading':'production.title');
   document.querySelector('.production-steps').hidden=job.kind==='plan';
+  const activityBox=$('production-activity');
+  const tracksProduction=['produce','revise','continue'].includes(job.kind);
+  const completed=job.status==='succeeded', failed=job.status==='failed';
+  activityBox.hidden=!(tracksProduction&&(running||completed||failed));
+  if(tracksProduction&&(running||completed||failed)) {
+    const age=value=>{const seconds=Math.max(0,Math.floor(value||0));return seconds<60?`${seconds}s`:`${Math.floor(seconds/60)}m ${seconds%60}s`;};
+    const activity=jobActivity||{};
+    const idle=activity.idleSeconds;
+    const stale=running&&(idle==null||idle>=60);
+    const phase=completed?'browser':activity.phase||'authoring';
+    const elapsed=age(activity.elapsedSeconds);
+    const detail=completed?t('production.completedIn',{time:elapsed}):failed?t('production.failedAfter',{time:elapsed}):idle==null?t('production.waitingLog'):idle>=300?t('production.stalled',{time:age(idle)}):idle>=60?t('production.noActivity',{time:age(idle)}):t('production.lastActivity',{time:age(idle)});
+    activityBox.textContent=completed||failed?detail:`${t(`production.phase.${phase}`)} · ${t('production.elapsed',{time:elapsed})}. ${detail}`;
+    activityBox.dataset.stale=String(stale);
+    const index={authoring:0,visuals:1,checks:3,browser:3}[phase]??0;
+    for(const step of document.querySelectorAll('[data-progress-step]')) {
+      const stepIndex={authoring:0,visuals:1,checks:3,browser:3}[step.dataset.progressStep];
+      const stepDone=completed||stepIndex<index||(phase==='checks'&&step.dataset.progressStep==='visuals');
+      step.dataset.state=stepDone?'done':stepIndex===index?'active':'pending';
+    }
+  } else activityBox.removeAttribute('data-stale');
   $('job-error').hidden=!job.error;$('job-error').textContent=job.error||'';
   $('cancel-job').hidden=!running;$('cancel-job').disabled=busy;
   $('retry-job').hidden=!['failed','interrupted','cancelled'].includes(job.status);$('retry-job').disabled=busy;
@@ -659,25 +867,31 @@ async function startJob(kind,feedback='') {
   const feedbackImages=kind==='revise'?await Promise.all(revisionImages.map(async image=>({name:image.name,data:await fileData(image.file)}))):[];
   workflow=await api('/api/job',{projectId:project.id,kind,feedback,feedbackImages});
   if(kind==='revise'){revisionImages.forEach(image=>URL.revokeObjectURL(image.url));revisionImages=[];$('review-feedback').value='';}
-  flowStage=kind==='visual'?'visual':'production';renderWorkflow();schedulePoll();
+  flowStage=kind==='visual'?'visual':kind==='cast'?'cast':kind==='plan'?'plan':'production';renderWorkflow();schedulePoll();
 }
 function schedulePoll() {
   clearTimeout(pollTimer);
-  if(workflow?.job?.status!=='running')return;
+  if(!workflow?.job?.id)return;
   const id=project.id;
-  pollTimer=setTimeout(async()=>{
+  const poll=async()=>{
     try {
       const [next,log]=await Promise.all([api('/api/workflow/'+id),api('/api/job-log/'+id)]);
       if(project?.id!==id)return;
-      workflow=next;$('job-log').textContent=log.log||t('job.preparing');
-      if(workflow.job.status==='succeeded') {flowStage=workflow.job.kind==='plan'?'plan':workflow.job.kind==='visual'?'visual':'review';notify(t(workflow.job.kind==='plan'?'job.planGenerated':workflow.job.kind==='visual'?'visual.generated':'job.pilotGenerated'));}
-      renderWorkflow();schedulePoll();
+      workflow=next;jobActivity=log.activity||null;$('job-log').textContent=log.log||t('job.preparing');
+      if(workflow.job.status==='succeeded') {
+        flowStage=workflow.job.kind==='plan'?'plan':workflow.job.kind==='cast'?'cast':workflow.job.kind==='visual'?'visual':'review';
+        const message=workflow.job.kind==='plan'?'job.planGenerated':workflow.job.kind==='cast'?'cast.generated':workflow.job.kind==='visual'?'visual.generated':'job.pilotGenerated';
+        notify(t(message));
+      }
+      renderWorkflow();if(workflow.job.status==='running')schedulePoll();
     } catch(error) {
       if(project?.id!==id)return;
       $('context-status').textContent=t('job.reconnecting');
-      schedulePoll();
+      pollTimer=setTimeout(poll,5000);
     }
-  },2200);
+  };
+  if(workflow.job.status==='running')pollTimer=setTimeout(poll,2200);
+  else poll();
 }
 function bindWorkflow() {
   api('/api/runner').then(value=>{runner=value;renderWorkflow();}).catch(error=>notify(error.message,true));
@@ -691,10 +905,12 @@ function bindWorkflow() {
   $('source-files').onchange=event=>{const files=Array.from(event.target.files),input=event.target;if(!files.length)return;flowWork(async()=>{try{for(const file of files)if(!file.size||file.size>25000000)throw new Error(t('file.invalid',{name:file.name}));await saveIntake();let count=0;for(const file of files){await flowAction('source',{name:file.name,data:await fileData(file)});count++;$('save-state').textContent=t('state.uploaded',{count,total:files.length});}notify(t('source.saved'));}finally{input.value='';}});};
   $('edit-direction').onclick=()=>showStage('intake');
   $('save-plan').onclick=()=>flowWork(async()=>{await savePlan();notify(t('plan.saved'));});
-  $('add-chapter').onclick=()=>{planDraft.chapters.push({title:t('plan.newChapter'),narration:'',visual:''});renderedPlan=null;updatePlanDraft();};
+  $('add-chapter').onclick=()=>{planDraft.chapters.push({title:t('plan.newChapter'),narration:'',visual:''});renderedPlan=null;$('cast-content').dataset.version='';updatePlanDraft();};
   $('plan-feedback').oninput=()=>{$('retry-plan').textContent=t($('plan-feedback').value.trim()?'plan.revise':'action.regenerate');};
   $('retry-plan').onclick=()=>flowWork(async()=>{if(workflowDirty)await saveIntake();await savePlan();await startJob('plan',$('plan-feedback').value.trim());});
-  $('approve-plan').onclick=()=>flowWork(async()=>{await savePlan();await flowAction('approve-plan');showStage('visual');await startJob('visual');});
+  $('approve-plan').onclick=()=>flowWork(async()=>{await savePlan();await flowAction('approve-plan');showStage('cast');});
+  $('cast-back').onclick=()=>showStage('plan');
+  $('cast-confirm').onclick=()=>flowWork(async()=>{await savePlan();if(!workflow.planApproved)await flowAction('approve-plan');showStage('visual');await startJob('visual');});
   $('continue-book').onclick=()=>flowWork(async()=>{await startJob('continue');});
   $('cancel-job').onclick=()=>flowWork(async()=>{await flowAction('cancel');clearTimeout(pollTimer);});
   $('retry-job').onclick=()=>flowWork(async()=>{const kind=workflow.job.kind==='verify'?workflow.job.sourceKind:workflow.job.kind;await startJob(kind,workflow.job.feedback||'');});
@@ -711,7 +927,30 @@ function bindWorkflow() {
   };
   $('visual-previous').onclick=()=>{if(visualEditMode)visualDraft=collectVisualPackage();const index=visualTabs.findIndex(tab=>tab.key===visualTab);if(index>0){visualTab=visualTabs[index-1].key;if(project?.id)localStorage.setItem(`ontoscience-visual-tab:${project.id}`,visualTab);renderWorkflow();}};
   $('visual-next').onclick=()=>{if(visualEditMode){const visualPackage=collectVisualPackage();visualDraft=visualPackage;flowWork(async()=>{await flowAction('visual-edit',{visualPackage});visualEditMode=false;visualDraft=null;visualConfirmed.add(visualTab);const index=visualTabs.findIndex(tab=>tab.key===visualTab);visualTab=visualTabs[Math.min(index+1,visualTabs.length-1)].key;if(project?.id)localStorage.setItem(`ontoscience-visual-tab:${project.id}`,visualTab);notify(t('visual.saved'));});}else{visualConfirmed.add(visualTab);const index=visualTabs.findIndex(tab=>tab.key===visualTab);if(index<visualTabs.length-1){visualTab=visualTabs[index+1].key;if(project?.id)localStorage.setItem(`ontoscience-visual-tab:${project.id}`,visualTab);renderWorkflow();}}};
-  $('visual-request').onclick=()=>flowWork(async()=>{const feedback=$('visual-feedback').value.trim();if(!feedback)throw new Error(t('visual.feedbackRequired'));await flowAction('visual-review',{feedback,scope:$('visual-feedback-scope').value});await startJob('visual',feedback);});
+  $('visual-feedback-scope').onchange=()=>renderWorkflow();
+  $('visual-content').addEventListener('change',event=>{
+    const radio=event.target.closest('[data-character-concept]');if(!radio?.checked)return;
+    flowWork(async()=>{
+      const visualPackage=collectVisualPackage();
+      const target=visualPackage.characters?.find(character=>character.name===radio.dataset.characterConcept);
+      if(!target)throw new Error(t('visual.characterMissing'));
+      target.selectedConcept=radio.dataset.conceptId;
+      workflow=await api('/api/workflow',{projectId:project.id,action:'visual-edit',visualPackage});
+      visualDraft=visualEditMode?visualPackage:null;
+      notify(t('visual.characterSelectedNotice',{name:target.name}));
+    });
+  });
+  $('visual-content').addEventListener('click',event=>{
+    const button=event.target.closest('[data-generate-character-concept]');if(!button)return;
+    const characterName=button.dataset.generateCharacterConcept;
+    flowWork(async()=>{
+      if(visualEditMode){const visualPackage=collectVisualPackage();workflow=await api('/api/workflow',{projectId:project.id,action:'visual-edit',visualPackage});visualDraft=visualPackage;}
+      workflow=await api('/api/character-concepts',{projectId:project.id,characterName});
+      visualDraft=visualEditMode?structuredClone(artifactStatus('visualPackage').package):null;
+      notify(t('visual.characterGenerated',{name:characterName}));
+    });
+  });
+  $('visual-request').onclick=()=>flowWork(async()=>{const feedback=$('visual-feedback').value.trim();if(!feedback)throw new Error(t('visual.feedbackRequired'));const scope=$('visual-feedback-scope').value;const characterName=scope==='characters'?$('visual-feedback-character').value:'';await flowAction('visual-review',{feedback,scope,characterName});await startJob('visual',feedback);});
   $('visual-generate').onclick=()=>flowWork(async()=>{await startJob('visual');});
   $('visual-retry').onclick=()=>flowWork(async()=>{await startJob('visual',workflow.job?.feedback||'');});
   $('visual-approve').onclick=()=>flowWork(async()=>{await flowAction('approve-visual');showStage('animatic');});

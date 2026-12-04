@@ -42,6 +42,7 @@ from projects import ProjectStore
 from workflow import Workflow
 from workflow_contract import set_artifact
 from audio_alignment import align_audio
+from character_concepts import concept_mime, concept_path, generate_character_concepts, save_character_image
 
 STORE = ProjectStore(Path.home() / '.papermorph-studio' / 'projects')
 FLOW = Workflow(STORE)
@@ -247,8 +248,25 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(200, FLOW.available())
             if path.startswith('/api/workflow/'):
                 return self.respond(200, FLOW.read(path.rsplit('/', 1)[-1]))
+            concept_match = re.fullmatch(r'/api/workflow-concept/([0-9a-f]{32})/([0-9a-f]{32})(?:\.(?:png|jpe?g|webp))?', path)
+            if concept_match:
+                project_id, image_id = concept_match.groups()
+                FLOW.read(project_id)
+                image = concept_path(FLOW.folder(project_id), image_id)
+                return self.respond(200, image.read_bytes(), concept_mime(image))
+            workflow_audio_match = re.fullmatch(r'/api/workflow-audio/([0-9a-f]{32})/(\d{2})\.mp3', path)
+            if workflow_audio_match:
+                project_id, chapter_number = workflow_audio_match.groups()
+                state = FLOW.read(project_id)
+                index = int(chapter_number) - 1
+                statuses = state.get('chapterAudioStatus') or []
+                if index < 0 or index >= len(statuses) or not statuses[index].get('audio'):
+                    raise ValueError('本章旁白尚未生成或对齐')
+                audio = FLOW.folder(project_id) / 'narration' / f'chapter-{chapter_number}.mp3'
+                return self.respond(200, audio.read_bytes(), 'audio/mpeg')
             if path.startswith('/api/job-log/'):
-                return self.respond(200, {'log': FLOW.log(path.rsplit('/', 1)[-1])})
+                project_id = path.rsplit('/', 1)[-1]
+                return self.respond(200, {'log': FLOW.log(project_id), 'activity': FLOW.activity(project_id)})
             if path.startswith('/api/assets/'):
                 assets = STORE.path(path.rsplit('/', 1)[-1]).parent / 'assets'
                 return self.respond(200, sorted(p.name for p in assets.glob('*') if p.is_file() and p.suffix in ('.png', '.jpg', '.jpeg', '.webp') and UPLOAD.fullmatch(p.name)))
@@ -323,6 +341,163 @@ class Handler(BaseHTTPRequestHandler):
             project = STORE.load(data['projectId'])
             if path == '/api/workflow':
                 return self.respond(200, FLOW.update(project['id'], data.get('action'), data))
+            if path == '/api/character-image':
+                character_name = data.get('characterName')
+                state = FLOW.read(project['id'])
+                package = state.get('contract', {}).get('artifacts', {}).get('visualPackage', {}).get('package') or {}
+                if not isinstance(character_name, str) or not any(item.get('name') == character_name for item in package.get('characters', [])):
+                    raise ValueError('角色不属于当前项目，请刷新页面后重试')
+                raw = base64.b64decode(data.get('data', ''), validate=True)
+                extension = Path(data.get('name', '')).suffix.lower()
+                image_id = save_character_image(FLOW.folder(project['id']), raw, extension)
+                updated = json.loads(json.dumps(package))
+                character = next(item for item in updated['characters'] if item.get('name') == character_name)
+                character['conceptCandidates'] = list(dict.fromkeys([*(character.get('conceptCandidates') or []), image_id]))[-12:]
+                character['selectedConcept'] = image_id
+                return self.respond(200, FLOW.update(project['id'], 'visual-edit', {'visualPackage': updated}))
+            if path == '/api/character-concepts':
+                state = FLOW.read(project['id'])
+                artifact = state.get('contract', {}).get('artifacts', {}).get('visualPackage', {})
+                package = artifact.get('package') or {}
+                character_name = data.get('characterName')
+                character = next((item for item in package.get('characters', []) if item.get('name') == character_name), None)
+                if not character:
+                    raise ValueError('角色不属于当前项目，请刷新页面后重试')
+                image_ids = generate_character_concepts(
+                    FLOW.folder(project['id']), character, package.get('style', ''),
+                )
+                updated = json.loads(json.dumps(package))
+                target = next(item for item in updated['characters'] if item['name'] == character_name)
+                candidates = list(target.get('conceptCandidates') or [])
+                target['conceptCandidates'] = (candidates + image_ids)[-12:]
+                result = FLOW.update(project['id'], 'visual-edit', {'visualPackage': updated})
+                return self.respond(200, result)
+            if path == '/api/workflow-audio-batch':
+                state = FLOW.read(project['id'])
+                chapters = (state.get('plan') or {}).get('chapters') or []
+                engine = data.get('engine', '')
+                language = state.get('intake', {}).get('language', 'en')
+                if engine not in ('edge', 'kokoro'):
+                    raise ValueError('请先选择 Edge 或 Kokoro 作为全书旁白方式')
+                if engine == 'kokoro' and language != 'en':
+                    raise ValueError('Kokoro 的逐词时间目前仅支持英文，请改用 Edge')
+                statuses = state.get('chapterAudioStatus') or []
+                replace_completed = data.get('replaceCompleted') is True
+                pending = [index for index, chapter in enumerate(chapters)
+                           if chapter.get('narration', '').strip()
+                           and (replace_completed or not (index < len(statuses) and statuses[index].get('audio')))]
+                if not pending:
+                    return self.respond(200, state)
+                voice = data.get('voice') or state.get('intake', {}).get('voice') or ('af_heart' if engine == 'kokoro' else 'zh-CN-XiaoxiaoNeural' if language == 'zh' else 'en-US-JennyNeural')
+                with tempfile.TemporaryDirectory() as temp:
+                    tmp = Path(temp)
+                    source = tmp / f'narration.{language}.json'
+                    beats = {f'ch{index + 1:02d}': chapters[index]['narration'].strip() for index in pending}
+                    source.write_text(json.dumps({'engine': engine, 'voice': voice, 'rate': '+0%', 'beats': beats}, ensure_ascii=False), encoding='utf-8')
+                    output = tmp / 'audio'
+                    command = ['uv', 'run'] + (['--python', '3.12', '--with', 'kokoro'] if engine == 'kokoro' else ['--with', 'edge-tts'])
+                    command += ['python', str(ROOT / '.claude/skills/papermorph/scripts/tts.py'), str(source), str(output)]
+                    result = subprocess.run(command, capture_output=True, text=True, timeout=3600)
+                    if result.returncode:
+                        raise ValueError((result.stderr or result.stdout)[-2000:] or f'{engine} 旁白生成失败')
+                    cache = json.loads(source.with_suffix('.timings.json').read_text(encoding='utf-8'))
+                    generated = []
+                    for index in pending:
+                        chapter_id = f'ch{index + 1:02d}'
+                        entry = cache.get(chapter_id) or {}
+                        words = entry.get('words') or []
+                        audio_path = output / f'{chapter_id}.mp3'
+                        if not words or not audio_path.is_file():
+                            raise ValueError(f'第 {index + 1} 章没有生成有效音频和逐词时间')
+                        timing = {key: entry[key] for key in ('dur', 'marks', 'cues', 'words') if key in entry}
+                        timing.update(alignment='aligned', method=engine)
+                        generated.append((index, chapters[index]['narration'].strip(), audio_path.read_bytes(), timing))
+                target_dir = FLOW.folder(project['id']) / 'narration'
+                target_dir.mkdir(parents=True, exist_ok=True)
+                for index, narration, audio_bytes, timing in generated:
+                    target_audio = target_dir / f'chapter-{index + 1:02d}.mp3'
+                    staged = target_audio.with_suffix('.mp3.tmp')
+                    staged.write_bytes(audio_bytes)
+                    os.replace(staged, target_audio)
+                    target_audio.with_suffix('.json').write_text(json.dumps({'text': narration, 'timing': timing}, ensure_ascii=False), encoding='utf-8')
+                for index, *_ in generated:
+                    state = FLOW.update(project['id'], 'chapter-audio', {'chapterIndex': index})
+                return self.respond(200, state)
+            if path == '/api/workflow-audio':
+                state = FLOW.read(project['id'])
+                chapters = (state.get('plan') or {}).get('chapters') or []
+                try:
+                    index = int(data.get('chapterIndex'))
+                except (TypeError, ValueError) as exc:
+                    raise ValueError('章节编号无效') from exc
+                if index < 0 or index >= len(chapters):
+                    raise ValueError('章节不存在')
+                narration = chapters[index].get('narration', '').strip()
+                if not narration:
+                    raise ValueError('本章没有旁白文本')
+                engine = data.get('engine', '')
+                language = state.get('intake', {}).get('language', 'en')
+                voice = data.get('voice') or state.get('intake', {}).get('voice') or ('af_heart' if engine == 'kokoro' else 'zh-CN-XiaoxiaoNeural' if language == 'zh' else 'en-US-JennyNeural')
+                target_dir = FLOW.folder(project['id']) / 'narration'
+                target_dir.mkdir(parents=True, exist_ok=True)
+                chapter_id = f'ch{index + 1:02d}'
+                target_audio = target_dir / f'chapter-{index + 1:02d}.mp3'
+                target_meta = target_audio.with_suffix('.json')
+                if engine in ('edge', 'kokoro'):
+                    if engine == 'kokoro' and language != 'en':
+                        raise ValueError('Kokoro 的逐词时间目前仅支持英文，请改用 Edge')
+                    with tempfile.TemporaryDirectory() as temp:
+                        tmp = Path(temp)
+                        source = tmp / f'narration.{language}.json'
+                        source.write_text(json.dumps({'engine': engine, 'voice': voice, 'rate': '+0%', 'beats': {chapter_id: narration}}, ensure_ascii=False), encoding='utf-8')
+                        output = tmp / 'audio'
+                        command = ['uv', 'run'] + (['--python', '3.12', '--with', 'kokoro'] if engine == 'kokoro' else ['--with', 'edge-tts'])
+                        command += ['python', str(ROOT / '.claude/skills/papermorph/scripts/tts.py'), str(source), str(output)]
+                        result = subprocess.run(command, capture_output=True, text=True, timeout=900)
+                        if result.returncode:
+                            raise ValueError((result.stderr or result.stdout)[-2000:] or f'{engine} 旁白生成失败')
+                        cache = json.loads(source.with_suffix('.timings.json').read_text(encoding='utf-8'))
+                        entry = cache.get(chapter_id) or {}
+                        words = entry.get('words') or []
+                        if not words or not (output / f'{chapter_id}.mp3').is_file():
+                            raise ValueError('语音引擎没有返回音频和逐词时间')
+                        timing = {key: entry[key] for key in ('dur', 'marks', 'cues', 'words') if key in entry}
+                        timing.update(alignment='aligned', method=engine)
+                        audio_bytes = (output / f'{chapter_id}.mp3').read_bytes()
+                elif data.get('data'):
+                    name = data.get('name', '')
+                    ext = Path(name).suffix.lower()
+                    if ext not in ('.mp3', '.wav', '.m4a'):
+                        raise ValueError('请选择 MP3、WAV 或 M4A 录音')
+                    try:
+                        raw = base64.b64decode(data['data'], validate=True)
+                    except (ValueError, TypeError) as exc:
+                        raise ValueError('录音文件数据无效') from exc
+                    if not raw or len(raw) > 25_000_000:
+                        raise ValueError('录音为空或超过 25 MB')
+                    with tempfile.TemporaryDirectory() as temp:
+                        tmp = Path(temp)
+                        uploaded = tmp / ('source' + ext)
+                        uploaded.write_bytes(raw)
+                        probe = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nokey=1:noprint_wrappers=1', str(uploaded)], capture_output=True, text=True, timeout=30)
+                        if probe.returncode:
+                            raise ValueError('无法读取录音时长，请检查音频文件')
+                        duration = float(probe.stdout.strip() or '0')
+                        if not 0 < duration <= 3600:
+                            raise ValueError('录音时长无效')
+                        normalized = tmp / 'narration.mp3'
+                        converted = subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', str(uploaded), '-codec:a', 'libmp3lame', '-b:a', '96k', str(normalized)], capture_output=True, timeout=120)
+                        if converted.returncode:
+                            raise ValueError('录音转码失败，请检查 ffmpeg 和音频文件')
+                        timing = align_audio(normalized, narration, duration)
+                        audio_bytes = normalized.read_bytes()
+                else:
+                    raise ValueError('请选择 Edge、Kokoro，或上传一段录音')
+                staged = target_audio.with_suffix('.mp3.tmp')
+                staged.write_bytes(audio_bytes)
+                os.replace(staged, target_audio)
+                target_meta.write_text(json.dumps({'text': narration, 'timing': timing}, ensure_ascii=False), encoding='utf-8')
+                return self.respond(200, FLOW.update(project['id'], 'chapter-audio', {'chapterIndex': index}))
             if path == '/api/job':
                 return self.respond(200, FLOW.start(project['id'], data.get('kind'), data.get('feedback', ''), data.get('feedbackImages', [])))
             if path == '/api/generated-export':

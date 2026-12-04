@@ -22,7 +22,7 @@
     <main id="pipeline" class="pipeline" hidden>
       <div class="flow-heading"><div><small data-i18n="brand.product">OntoScience 制作流程</small><h1 id="flow-title"></h1></div><button id="open-editor" class="quiet" type="button" data-i18n="action.refine">分镜精修</button></div>
       <nav id="flow-nav" class="flow-nav" aria-label="制作阶段" data-i18n-aria="nav.stages">
-        <button type="button" data-stage="intake" data-i18n="stage.intake">1 · 理解作品</button><button type="button" data-stage="plan" data-i18n="stage.plan">2 · 故事包</button><button type="button" data-stage="visual" data-i18n="stage.visual">3 · 视觉包</button><button type="button" data-stage="animatic" data-i18n="stage.animatic">4 · 粗剪</button><button type="button" data-stage="production" data-i18n="stage.production">5 · 完整制作</button><button type="button" data-stage="review" data-i18n="stage.review">6 · 导演审查</button><button type="button" data-stage="delivery" data-i18n="stage.delivery">7 · 交付</button>
+        <button type="button" data-stage="intake" data-i18n="stage.intake">1 · 理解作品</button><button type="button" data-stage="plan" data-i18n="stage.plan">2 · 故事包</button><button type="button" data-stage="cast" data-i18n="stage.cast">3 · 人物与场景</button><button type="button" data-stage="visual" data-i18n="stage.visual">4 · 视觉包</button><button type="button" data-stage="animatic" data-i18n="stage.animatic">5 · 粗剪</button><button type="button" data-stage="production" data-i18n="stage.production">6 · 完整制作</button><button type="button" data-stage="review" data-i18n="stage.review">7 · 导演审查</button><button type="button" data-stage="delivery" data-i18n="stage.delivery">8 · 交付</button>
       </nav>
       <div class="flow-layout">
         <div class="flow-content">
@@ -52,8 +52,15 @@
             <div id="plan-tools" hidden><button id="add-chapter" type="button" class="quiet" data-i18n="action.addChapter">添加章节</button><span id="plan-save-state" role="status"></span><label for="plan-feedback" data-i18n="label.planFeedback">方案修改意见</label><textarea id="plan-feedback" rows="3" maxlength="5000" data-i18n-placeholder="placeholder.planFeedback" placeholder="写下需要调整的内容，OntoScience 会据此修改方案"></textarea></div>
             <div class="flow-actions"><button id="edit-direction" type="button" class="quiet" data-i18n="action.adjust">调整材料与方向</button><button id="save-plan" type="button" class="quiet" data-i18n="action.savePlan">保存方案</button><button id="retry-plan" type="button" class="quiet" data-i18n="action.regenerate">重新生成</button><button id="approve-plan" type="button" class="primary" data-i18n="action.approvePlan">确认方案，制作样片</button></div>
           </section>
+          <section data-panel="cast" hidden>
+            <div class="stage-kicker" data-i18n="cast.kicker">阶段 3 · 人物与场景</div>
+            <h2 data-i18n="cast.title">确认人物与场景</h2>
+            <p class="stage-intro" data-i18n="cast.intro">先确认谁会出场、每个人长什么样，以及每一幕发生在哪里、画面要出现什么。确认后再制定统一视觉规则。</p>
+            <div id="cast-content"></div>
+            <div class="flow-actions"><button id="cast-back" type="button" class="quiet" data-i18n="cast.back">返回故事包</button><button id="cast-confirm" type="button" class="primary" data-i18n="cast.confirm">确认人物与场景，生成视觉包</button></div>
+          </section>
           <section data-panel="visual" hidden>
-            <div class="stage-kicker" data-i18n="visual.kicker">阶段 3 · 视觉包</div>
+            <div class="stage-kicker" data-i18n="visual.kicker">阶段 4 · 视觉包</div>
             <h2 data-i18n="visual.title">确认视觉包</h2>
             <p class="stage-intro" data-i18n="visual.intro">把角色、场景、道具和镜头规则固定下来，后续每个镜头都按这套设定制作。</p>
             <div id="visual-state" class="stage-state" role="status"></div>
@@ -67,6 +74,8 @@
               <textarea id="visual-feedback" rows="4" maxlength="10000" data-i18n-placeholder="visual.feedbackPlaceholder" placeholder="例如：小红帽始终保持在房子前景层后面；森林颜色更明亮"></textarea>
               <label for="visual-feedback-scope" data-i18n="visual.scopeLabel">建议范围</label>
               <select id="visual-feedback-scope"><option value="all" data-i18n-option="visual.scopeAll">整个视觉包</option><option value="characters" data-i18n-option="visual.scopeCharacters">角色设定</option><option value="sets" data-i18n-option="visual.scopeSets">场景与图层</option><option value="cameraRules" data-i18n-option="visual.scopeCamera">镜头规则</option><option value="sound" data-i18n-option="visual.scopeSound">声音方向</option></select>
+              <label id="visual-feedback-character-wrap" for="visual-feedback-character" hidden data-i18n="visual.scopeCharacterLabel">指定角色</label>
+              <select id="visual-feedback-character" hidden></select>
               <div class="flow-actions"><button id="visual-request" type="button" class="quiet" data-i18n="visual.requestChanges">提交建议并重新生成</button></div>
             </details>
             <div class="flow-actions visual-actions"><button id="visual-previous" type="button" class="quiet" data-i18n="visual.previous">上一步</button><button id="visual-next" type="button" class="quiet" data-i18n="visual.next">保存并继续</button><button id="visual-edit" type="button" class="quiet" data-i18n="visual.editPackage">编辑视觉包</button><button id="visual-save" type="button" class="quiet" data-i18n="visual.save">保存修改</button><button id="visual-generate" type="button" class="quiet" data-i18n="visual.generate">生成视觉包</button><button id="visual-retry" type="button" class="quiet" data-i18n="visual.retry">重试视觉包</button><button id="visual-approve" type="button" class="primary" data-i18n="visual.approve">确认视觉包，进入粗剪</button></div>
@@ -76,13 +85,15 @@
             <h2 data-i18n="animatic.title">审阅粗剪与字幕</h2>
             <p class="stage-intro" data-i18n="animatic.intro">先确认节奏、旁白、字幕和镜头因果，再投入完整美术制作。</p>
             <div id="animatic-state" class="stage-state" role="status"></div>
-            <div id="animatic-blockers" class="flow-error" hidden></div>
+            <div id="animatic-blockers" class="stage-state" hidden></div>
+            <div id="animatic-batch" class="animatic-batch"></div>
             <div id="animatic-content" class="animatic-list"></div>
             <div class="flow-actions"><button id="animatic-preview" type="button" class="quiet" data-i18n="animatic.preview">打开粗剪预览</button><button id="animatic-approve" type="button" class="primary" data-i18n="animatic.approve">确认粗剪，进入完整制作</button></div>
           </section>
           <section data-panel="production" hidden>
             <h2 id="production-heading" data-i18n="production.title">自动制作样片</h2><div id="production-status" class="production-status" role="status"></div>
-            <ol class="production-steps"><li data-i18n="production.step1">读取已确认的方案与素材</li><li data-i18n="production.step2">制作脚本、分镜、画面与动画</li><li data-i18n="production.step3">生成旁白与时间信息</li><li data-i18n="production.step4">构建静态书，运行检查</li></ol>
+            <div id="production-activity" class="production-activity" role="status" aria-live="polite" hidden></div>
+            <ol class="production-steps"><li data-progress-step="authoring" data-i18n="production.step1">读取已确认的方案与素材</li><li data-progress-step="visuals" data-i18n="production.step2">制作脚本、分镜、画面与动画</li><li data-progress-step="checks" data-i18n="production.step3">生成旁白与时间信息</li><li data-progress-step="browser" data-i18n="production.step4">构建静态书，运行检查</li></ol>
             <p id="job-error" class="flow-error" role="alert" hidden></p>
             <div class="flow-actions"><button id="cancel-job" type="button" class="quiet" data-i18n="production.stop">停止任务</button><button id="verify-existing" type="button" class="quiet" data-i18n="action.verify">重新验收已有文件</button><button id="retry-job" type="button" class="primary" data-i18n="production.retry">重试任务</button><button id="go-review" type="button" class="primary" data-i18n="production.review">审阅样片</button></div>
           </section>

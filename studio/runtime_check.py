@@ -13,6 +13,19 @@ from playwright.async_api import async_playwright
 
 
 PLACEHOLDERS = re.compile(r'\b(?:SERIES TITLE|EPISODE TITLE|CHAPTER TITLE|One line about the series\.|One sentence: what this is and who it is for\.|Describe the (?:cover )?still\.)', re.I)
+HOLD_SECONDS = .6
+DURATION_OVERRUN_TOLERANCE = 1.0
+
+
+def beat_duration_evidence(end, pre, voice_duration):
+    """Return Papermorph's timeline overrun beyond voice plus its normal end hold."""
+    overrun = end - pre - voice_duration - HOLD_SECONDS
+    return {
+        'voice': round(pre + voice_duration, 3),
+        'timeline': round(end, 3),
+        'overrun': round(overrun, 3),
+        'passed': overrun <= DURATION_OVERRUN_TOLERANCE,
+    }
 
 
 class StaticBook(SimpleHTTPRequestHandler):
@@ -24,7 +37,7 @@ class StaticBook(SimpleHTTPRequestHandler):
 
 
 async def check(book, report, tier, language):
-    evidence = {'version': 1, 'passed': False, 'errors': [], 'pages': [], 'beats': []}
+    evidence = {'version': 1, 'passed': False, 'errors': [], 'pages': [], 'beats': [], 'timelines': []}
     report.parent.mkdir(parents=True, exist_ok=True)
     httpd = ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(StaticBook, directory=str(book)))
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -48,7 +61,12 @@ async def check(book, report, tier, language):
             page.set_default_timeout(10000)
             page.on('pageerror', lambda e: errors.append(str(e)))
             page.on('response', lambda r: r.status >= 400 and not r.url.endswith('/favicon.ico') and errors.append(f'HTTP {r.status}: {r.url}'))
-            page.on('requestfailed', lambda r: errors.append('Request failed: ' + r.url))
+            def request_failed(request):
+                # Navigation after playback intentionally cancels the old page's media request.
+                failure = request.failure or ''
+                if 'ERR_ABORTED' not in failure:
+                    errors.append(f'Request failed ({failure or "unknown"}): {request.url}')
+            page.on('requestfailed', request_failed)
             page.on('console', lambda m: m.type == 'error' and errors.append(m.text))
 
             async def load(relative, viewport):
@@ -97,6 +115,28 @@ async def check(book, report, tier, language):
                             await page.evaluate('i=>seek(i,false)', i)
                             await page.evaluate('f=>{P.t=Math.max(0,P.end*f);evalTo(P.t)}', fraction)
                             await page.wait_for_timeout(100)
+                        if not timing.get('silent'):
+                            await page.evaluate('i=>seek(i,false)', i)
+                            try:
+                                await page.wait_for_function('P.audio && (P.audio.readyState >= 1 || P.audio.error)', timeout=10000)
+                                media = await page.evaluate('P.audio ? {duration:P.audio.duration,error:P.audio.error?.message||P.audio.error?.code||null} : null')
+                                if not media or media['error'] or not isinstance(media['duration'], (int, float)):
+                                    errors.append(f'Narration clip could not be decoded: {relative}:{beat["id"]} ({media})')
+                                elif abs(media['duration'] - timing['dur']) > .25:
+                                    errors.append(f'Narration file/timing mismatch: {relative}:{beat["id"]} file {media["duration"]:.3f}s, timing {timing["dur"]:.3f}s')
+                            except Exception as exc:
+                                errors.append(f'Narration metadata unavailable: {relative}:{beat["id"]} ({exc})')
+                            end = await page.evaluate('P.end')
+                            duration = beat_duration_evidence(end, beat['pre'], timing['dur'])
+                            duration['path'] = relative
+                            duration['beat'] = beat['id']
+                            evidence['timelines'].append(duration)
+                            if not duration['passed']:
+                                errors.append(
+                                    f"Narration/timeline mismatch: {relative}:{beat['id']} "
+                                    f"voice {duration['voice']:.2f}s, timeline {duration['timeline']:.2f}s "
+                                    f"({duration['overrun']:+.2f}s beyond Papermorph's normal hold)"
+                                )
                         evidence['beats'].append(relative + ':' + beat['id'])
                     if beats:
                         await page.evaluate('()=>{seek(0,false);P.t=Math.min(P.end,1.5);evalTo(P.t)}')
