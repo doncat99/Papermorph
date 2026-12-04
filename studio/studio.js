@@ -99,10 +99,19 @@ async function save() {
 }
 async function withBusy(work) {
   if (busy) return;
-  busy=true; $('save').disabled=true; $('export').disabled=true; $('preview').disabled=true; $('generate').disabled=true;
-  renderWorkflow();
-  try { await work(); } catch(error) {notify(error.message,true);$('save-state').textContent=t(dirty?'state.unsaved':'state.failed');}
-  finally {busy=false; $('generate').disabled=false; render(); setDirty(dirty);}
+  busy=true;
+  try {
+    $('save').disabled=true; $('export').disabled=true; $('preview').disabled=true; $('generate').disabled=true;
+    renderWorkflow();
+    await work();
+  } catch(error) {
+    notify(error.message || t('network.failed'),true);
+    $('save-state').textContent=t(dirty?'state.unsaved':'state.failed');
+  } finally {
+    busy=false;
+    try { render(); setDirty(dirty); }
+    catch(error) { notify(error.message || t('network.failed'),true); }
+  }
 }
 async function fileData(file) {
   if (file.size>25_000_000) throw new Error(t('file.tooLarge'));

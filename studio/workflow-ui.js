@@ -212,7 +212,10 @@ function renderPlan(running) {
 }
 function renderCast(running) {
   const root=$('cast-content'), visual=artifactStatus('visualPackage');
-  const version=()=>JSON.stringify([planDraft?.characters,planDraft?.chapters?.map(chapter=>[chapter.title,chapter.visual]),visual.status,visual.error,visual.package,workflow?.job?.status,workflow?.job?.kind,workflow?.job?.error,workflow?.artifact?.jobId]);
+  // Interaction state belongs in the render key.  Without it, the busy
+  // render disables the card once, and the completed render is skipped as
+  // "unchanged", leaving every control disabled until a full page reload.
+  const version=()=>JSON.stringify([running,busy,planDraft?.characters,planDraft?.chapters?.map(chapter=>[chapter.title,chapter.visual]),visual.status,visual.error,visual.package,workflow?.job?.status,workflow?.job?.kind,workflow?.job?.error,workflow?.artifact?.jobId]);
   if(root.dataset.version===version())return;
   root.dataset.version=version();root.replaceChildren();
   if(!planDraft){const empty=document.createElement('p');empty.className='flow-empty';empty.textContent=t('plan.empty');root.append(empty);return;}
@@ -957,9 +960,19 @@ async function saveIntake() {
 }
 async function flowWork(fn) {
   if(busy)return;
-  busy=true;renderWorkflow();
-  try{await fn();}catch(error){notify(error.message,true);}
-  finally{busy=false;renderWorkflow();}
+  busy=true;
+  try {
+    // Rendering is part of the guarded operation.  A render exception must
+    // never strand the whole workflow in the disabled/busy state.
+    renderWorkflow();
+    await fn();
+  } catch(error) {
+    notify(error.message || t('network.failed'),true);
+  } finally {
+    busy=false;
+    try { renderWorkflow(); }
+    catch(error) { notify(error.message || t('network.failed'),true); }
+  }
 }
 async function startJob(kind,feedback='',returnStage=null) {
   const feedbackImages=kind==='revise'?await Promise.all(revisionImages.map(async image=>({name:image.name,data:await fileData(image.file)}))):[];
