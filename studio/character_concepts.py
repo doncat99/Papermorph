@@ -7,6 +7,7 @@ import re
 import urllib.parse
 import urllib.error
 import urllib.request
+import time
 import uuid
 from pathlib import Path
 
@@ -113,11 +114,40 @@ def generate_character_concepts(project_dir, character, style, *, feedback='', a
             parsed = urllib.parse.urlsplit(item['url'])
             if parsed.scheme != 'https' or not parsed.hostname:
                 raise ValueError('角色形象服务返回了不安全的图片地址')
-            try:
-                response = fetch(item['url'], timeout=60)
-                raw = response.read(15_000_001)
-            except (urllib.error.URLError, TimeoutError, OSError) as exc:
-                raise ValueError('下载角色造型图失败，请检查图片服务返回的链接和网络') from exc
+            image_request = urllib_request.Request(
+                item['url'],
+                headers={
+                    'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+                    'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+                    'Referer': base + '/',
+                },
+            )
+            for attempt in range(2):
+                try:
+                    response = fetch(image_request, timeout=60)
+                    raw = response.read(15_000_001)
+                    break
+                except urllib.error.HTTPError as exc:
+                    try:
+                        body = exc.read(2_000).decode('utf-8', errors='replace')
+                    except (OSError, UnicodeError):
+                        body = ''
+                    finally:
+                        exc.close()
+                    cloudflare = re.search(r'error code:\s*(\d+)', body, re.I)
+                    retryable = exc.code in (408, 425, 429, 500, 502, 503, 504)
+                    if retryable and attempt == 0:
+                        time.sleep(1)
+                        continue
+                    detail = f'，CDN 错误码 {cloudflare.group(1)}' if cloudflare else ''
+                    raise ValueError(f'图片 CDN 拒绝下载角色造型图（HTTP {exc.code}{detail}）') from exc
+                except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                    if attempt == 0:
+                        time.sleep(1)
+                        continue
+                    reason = getattr(exc, 'reason', '')
+                    detail = f'：{str(reason)[:240]}' if reason else ''
+                    raise ValueError(f'下载角色造型图失败，已自动重试一次{detail}') from exc
         else:
             raise ValueError('角色形象服务返回了无效图片')
         if not raw.startswith(b'\x89PNG\r\n\x1a\n') or len(raw) > 15_000_000:
