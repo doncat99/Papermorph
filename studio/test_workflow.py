@@ -81,6 +81,9 @@ class WorkflowTest(unittest.TestCase):
         self.flow.write(self.pid, state)
         folder = self.flow.folder(self.pid) / 'jobs' / job_id / 'steps' / 'shared-design'
         (folder / 'work').mkdir(parents=True)
+        atomic_json(folder / 'work/request.json', {'chapterNumber': 1, 'castOptions': [{'id': 'red'}],
+                    'setOptions': [{'name': 'forest'}], 'propOptions': [{'name': 'basket'}],
+                    'requiredReferences': ['stories.md']})
         atomic_json(folder.parent.parent / 'pipeline.json', {'steps': [{'id': 'shared-design', 'status': 'running'}]})
         commands = []
 
@@ -103,6 +106,10 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(saved['sessionCwd'], str((folder / 'work').resolve()))
         self.assertNotIn('--ephemeral', commands[0][0])
         self.assertIn('--json', commands[0][0])
+        execution = json.loads((folder / 'execution.json').read_text())
+        self.assertEqual(execution['contextSources']['characterCount'], 1)
+        self.assertEqual(execution['contextSources']['setCount'], 1)
+        self.assertEqual(execution['contextSources']['propCount'], 1)
 
         retry_id = 'session-retry'
         retry_state = {'job': {'id': retry_id, 'status': 'running', 'kind': 'produce'}}
@@ -1028,13 +1035,17 @@ class WorkflowTest(unittest.TestCase):
             run.return_value.stderr = ''
             def verify(command, **kwargs):
                 if '--report' in command:
-                    Path(command[command.index('--report') + 1]).write_text(json.dumps({'version': 1, 'passed': False, 'errors': ['paperCam requires baked layer arrays']}))
+                    if '--focus-failure' in command:
+                        focus = json.loads(Path(command[command.index('--focus-failure') + 1]).read_text())
+                        self.assertEqual(focus['ruleId'], 'cast.articulated-part-motion')
+                    Path(command[command.index('--report') + 1]).write_text(json.dumps({'version': 1, 'passed': False, 'errors': ['paperCam requires baked layer arrays'], 'failures': []}))
                     return subprocess.CompletedProcess(command, 1, '', '')
                 return run.return_value
             import subprocess
             run.side_effect = verify
+            focus = {'ruleId': 'cast.articulated-part-motion', 'rigId': 'red', 'file': 'head.png', 'beat': 'one', 'sampleFractions': [0.37]}
             with self.assertRaisesRegex(ValueError, 'baked layer arrays'):
-                self.flow.check_artifact(self.pid, state, folder)
+                self.flow.check_artifact(self.pid, state, folder, chapter='ch01', focus_failure=focus)
 
     def test_revision_images_are_validated_and_persisted_with_job(self):
         state = self.intake()
@@ -1099,6 +1110,32 @@ class WorkflowTest(unittest.TestCase):
         self.flow.recover_interrupted()
         self.assertEqual(self.flow.read(self.pid)['job']['status'], 'interrupted')
 
+    def test_interrupted_invocation_gets_one_receipt_with_usage_and_file_delta(self):
+        state = self.intake()
+        state['job'] = {'id': 'c' * 32, 'status': 'running'}
+        self.flow.write(self.pid, state)
+        job = self.flow.folder(self.pid) / 'jobs' / state['job']['id']
+        step = job / 'steps' / 'chapter-01'
+        (step / 'work').mkdir(parents=True)
+        atomic_json(job / 'pipeline.json', {'activeStep': 'chapter-01', 'steps': [{'id': 'chapter-01', 'status': 'running'}]})
+        atomic_json(step / 'execution.json', {'attempt': 1, 'startedAt': time.time() - 2,
+                    'requestContractHash': 'contract-hash', 'contextSources': {'chapter': 1},
+                    'inputSnapshot': {}, 'logOffset': 0, 'receiptWritten': False, 'resumeMode': 'fresh'})
+        (step / 'agent.log').write_text(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 17,
+                    'cached_input_tokens': 11, 'output_tokens': 3, 'reasoning_output_tokens': 1}}) + '\n')
+        (step / 'work' / 'partial.md').write_text('partial')
+
+        self.flow.recover_interrupted()
+        self.flow.recover_interrupted()
+        receipts = (step / 'invocations.jsonl').read_text().splitlines()
+        self.assertEqual(len(receipts), 1)
+        receipt = json.loads(receipts[0])
+        self.assertEqual(receipt['status'], 'interrupted')
+        self.assertEqual(receipt['failureCategory'], 'executor_interrupted')
+        self.assertEqual(receipt['usage']['input_tokens'], 17)
+        self.assertIn('partial.md', receipt['changedFiles'])
+        self.assertEqual(receipt['requestContractHash'], 'contract-hash')
+
     def test_ambiguous_or_linked_output_is_rejected(self):
         work = Path(self.temp.name) / 'work'
         for slug in ('book', 'other'):
@@ -1137,7 +1174,7 @@ class WorkflowTest(unittest.TestCase):
             kit.write_text('Shared assets')
             if 'Plan ONLY' in prompt:
                 shots = dest / 'work/shot-plans/ch01.json'
-                atomic_json(shots, [dict(scene='room', shot='one', framing='wide', motion='hold', transition='cut', motivation='intro', start=0, end=1)])
+                atomic_json(shots, [dict(scene='room', shot='one', framing='wide', motion='hold', transition='cut', motivation='intro', castIds=[], setNames=[], propNames=[], start=0, end=1)])
         with patch('production.Production.preflight'), patch.object(self.flow, 'production_agent', side_effect=complete):
             self.flow.run(self.pid, state, '')
         loaded = self.flow.read(self.pid)

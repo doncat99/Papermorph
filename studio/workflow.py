@@ -48,6 +48,66 @@ def atomic_json(path, data):
         staged.unlink(missing_ok=True)
 
 
+def usage_totals(log_path, offset=0):
+    totals = {'input_tokens': 0, 'cached_input_tokens': 0, 'cache_write_input_tokens': 0,
+              'output_tokens': 0, 'reasoning_output_tokens': 0, 'turns': 0}
+    try:
+        with log_path.open('rb') as stream:
+            stream.seek(offset)
+            lines = stream.read().decode('utf-8', errors='replace').splitlines()
+    except OSError:
+        return totals
+    for line in lines:
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        usage = event.get('usage') if isinstance(event, dict) and event.get('type') == 'turn.completed' else None
+        if not isinstance(usage, dict):
+            continue
+        totals['turns'] += 1
+        for key in totals.keys() - {'turns'}:
+            value = usage.get(key, 0)
+            if isinstance(value, int) and value >= 0:
+                totals[key] += value
+    return totals
+
+
+def usage_add(left, right):
+    return {key: left.get(key, 0) + right.get(key, 0) for key in left.keys() | right.keys()}
+
+
+def request_context_summary(request):
+    plan = request.get('plan') if isinstance(request, dict) else {}
+    visual = request.get('visualPackage') if isinstance(request, dict) else {}
+    cast = visual.get('characters', []) if isinstance(visual, dict) else []
+    cast_options = request.get('castOptions', []) if isinstance(request, dict) else []
+    sets = (visual.get('sets', []) if isinstance(visual, dict) else []) + (request.get('setOptions', []) if isinstance(request, dict) else [])
+    props = (visual.get('props', []) if isinstance(visual, dict) else []) + (request.get('propOptions', []) if isinstance(request, dict) else [])
+    return {'requestKeys': sorted(request) if isinstance(request, dict) else [],
+            'chapter': request.get('chapterNumber') if isinstance(request, dict) else None,
+            'chapterCount': len(plan.get('chapters', [])) if isinstance(plan, dict) and isinstance(plan.get('chapters'), list) else 0,
+            'characterCount': max(len(cast), len(cast_options)) if isinstance(cast, list) and isinstance(cast_options, list) else 0,
+            'setCount': len(sets) if isinstance(sets, list) else 0,
+            'propCount': len(props) if isinstance(props, list) else 0,
+            'narrationAssetCount': len(request.get('narrationAssets', [])) if isinstance(request, dict) and isinstance(request.get('narrationAssets'), list) else 0,
+            'sourceCount': len(request.get('sources', [])) if isinstance(request, dict) and isinstance(request.get('sources'), list) else 0,
+            'references': request.get('requiredReferences', []) if isinstance(request, dict) else []}
+
+
+def workspace_snapshot(root):
+    snapshot = {}
+    for path in root.rglob('*'):
+        if path.is_file() and not path.is_symlink():
+            stat = path.stat()
+            snapshot[path.relative_to(root).as_posix()] = [stat.st_size, stat.st_mtime_ns]
+    return snapshot
+
+
+def changed_paths(before, after):
+    return sorted(name for name in before.keys() | after.keys() if before.get(name) != after.get(name))
+
+
 def validate_plan(plan, tier=None):
     if not isinstance(plan, dict) or not isinstance(plan.get('summary'), str) or not plan['summary'].strip() or len(plan['summary']) > 12000 or not isinstance(plan.get('chapters'), list) or not 1 <= len(plan['chapters']) <= 12:
         raise ValueError('方案需包含概要及 1–12 个章节')
@@ -272,13 +332,51 @@ class Workflow:
             try:
                 state = json.loads(path.read_text())
                 if state.get('job', {}).get('status') == 'running':
-                    lock_path = path.parent / 'jobs' / state['job']['id'] / 'worker.lock'
+                    job_folder = path.parent / 'jobs' / state['job']['id']
+                    lock_path = job_folder / 'worker.lock'
                     lock_path.parent.mkdir(parents=True, exist_ok=True)
                     with lock_path.open('a+') as handle:
                         try:
                             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
                         except BlockingIOError:
                             continue
+                        try:
+                            pipeline_path = job_folder / 'pipeline.json'
+                            pipeline = json.loads(pipeline_path.read_text(encoding='utf-8'))
+                            step_id = pipeline.get('activeStep')
+                            execution_path = job_folder / 'steps' / step_id / 'execution.json'
+                            execution = json.loads(execution_path.read_text(encoding='utf-8'))
+                            receipt_path = execution_path.parent / 'invocations.jsonl'
+                            receipts = [json.loads(line) for line in receipt_path.read_text(encoding='utf-8').splitlines() if line.strip()] if receipt_path.is_file() else []
+                            attempt = execution.get('attempt')
+                            if not execution.get('receiptWritten') and not any(item.get('attempt') == attempt for item in receipts):
+                                before = execution.get('inputSnapshot', {})
+                                after = workspace_snapshot(execution_path.parent / 'work')
+                                usage = usage_totals(execution_path.parent / 'agent.log', execution.get('logOffset', 0))
+                                usage_before = {'input_tokens': 0, 'cached_input_tokens': 0, 'cache_write_input_tokens': 0,
+                                                'output_tokens': 0, 'reasoning_output_tokens': 0, 'turns': 0}
+                                for item in receipts:
+                                    usage_before = usage_add(usage_before, item.get('usage', {}))
+                                usage_after = usage_add(usage_before, usage)
+                                changed = changed_paths(before, after)
+                                started_at = execution.get('startedAt', time.time())
+                                receipt = {'attempt': attempt, 'startedAt': started_at, 'finishedAt': time.time(),
+                                           'durationSeconds': round(max(0, time.time() - started_at), 3),
+                                           'status': 'interrupted', 'failureCategory': 'executor_interrupted',
+                                           'error': 'Worker exited before the model invocation receipt was finalized.',
+                                           'resumeMode': execution.get('resumeMode', 'fresh'),
+                                           'requestContractHash': execution.get('requestContractHash'),
+                                           'contextSources': execution.get('contextSources', {}), 'usage': usage,
+                                           'usageBefore': usage_before, 'usageAfter': usage_after,
+                                           'changedFileCount': len(changed), 'changedFiles': changed[:100],
+                                           'omittedChangedFileCount': max(0, len(changed) - 100),
+                                           'outputBytes': max(0, (execution_path.parent / 'agent.log').stat().st_size - execution.get('logOffset', 0))}
+                                with receipt_path.open('a', encoding='utf-8') as receipts_file:
+                                    receipts_file.write(json.dumps(receipt, ensure_ascii=False) + '\n')
+                                execution['receiptWritten'] = True
+                                atomic_json(execution_path, execution)
+                        except (OSError, ValueError, TypeError, AttributeError):
+                            pass
                         state['job'].update(status='interrupted', error='执行进程已结束。可重新验收已有文件或重新运行。')
                         atomic_json(path, state)
             except (OSError, ValueError):
@@ -993,7 +1091,7 @@ class Workflow:
             raise ValueError('成品目录无效')
         return self.folder(pid) / 'jobs' / state['artifact']['jobId'] / 'work' / 'site' / slug
 
-    def check_artifact(self, pid, state, folder, chapter=None, progress=None):
+    def check_artifact(self, pid, state, folder, chapter=None, progress=None, focus_failure=None):
         work = folder / 'work'
         job = state['job']
         book = output_book(work)
@@ -1040,13 +1138,22 @@ class Workflow:
             command += ['--cast-bindings', str(cast_evidence)]
         if chapter:
             command += ['--chapter', chapter]
+        focus_path = None
+        if focus_failure:
+            focus_path = folder / 'focus-failure.json'
+            atomic_json(focus_path, focus_failure)
+            command += ['--focus-failure', str(focus_path)]
         effective = job.get('sourceKind') if job['kind'] == 'verify' else job['kind']
         if not chapter and (effective == 'produce' or (effective == 'revise' and (state.get('artifact') or {}).get('scope') != 'complete')):
             command += ['--partial-cast']
         try:
-            browser = subprocess.run(command, capture_output=True, text=True, timeout=300)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise ValueError('宿主浏览器验收不可用: ' + str(exc)) from exc
+            try:
+                browser = subprocess.run(command, capture_output=True, text=True, timeout=300)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise ValueError('宿主浏览器验收不可用: ' + str(exc)) from exc
+        finally:
+            if focus_path:
+                focus_path.unlink(missing_ok=True)
         if not report.is_file():
             raise ValueError('宿主浏览器未写入验收证据: ' + browser.stderr[-500:])
         evidence = json.loads(report.read_text())
@@ -1094,6 +1201,32 @@ class Workflow:
             process_cwd = None
         (folder / 'prompt.txt').write_text(prompt, encoding='utf-8')
         process = None
+        log_path = folder / 'agent.log'
+        invocation_path = folder / 'invocations.jsonl'
+        request_path = folder / 'work' / 'request.json'
+        try:
+            request = json.loads(request_path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            request = {'prompt': prompt}
+        contract_hash = hashlib.sha256(json.dumps(request, sort_keys=True, ensure_ascii=False,
+                                                   separators=(',', ':')).encode()).hexdigest()
+        context_sources = request_context_summary(request)
+        try:
+            previous_invocations = [json.loads(line) for line in invocation_path.read_text(encoding='utf-8').splitlines() if line.strip()]
+        except (OSError, ValueError):
+            previous_invocations = []
+        cumulative_before = {'input_tokens': 0, 'cached_input_tokens': 0, 'cache_write_input_tokens': 0,
+                             'output_tokens': 0, 'reasoning_output_tokens': 0, 'turns': 0}
+        try:
+            resumed_invocations = [json.loads(line) for line in (folder / 'resume-history.jsonl').read_text(encoding='utf-8').splitlines() if line.strip()]
+        except (OSError, ValueError):
+            resumed_invocations = []
+        for prior in resumed_invocations:
+            if isinstance(prior, dict) and isinstance(prior.get('usage'), dict):
+                cumulative_before = usage_add(cumulative_before, prior['usage'])
+        for prior in previous_invocations:
+            if isinstance(prior, dict) and isinstance(prior.get('usage'), dict):
+                cumulative_before = usage_add(cumulative_before, prior['usage'])
 
         def persist_session(found_id, cwd):
             if not found_id:
@@ -1111,7 +1244,7 @@ class Workflow:
 
         try:
             for attempt in range(2):
-                with (folder / 'agent.log').open('a', encoding='utf-8') as log:
+                with log_path.open('a', encoding='utf-8') as log:
                     if attempt:
                         log.write('上游服务暂时失败，自动重试当前步骤（1/1）\n')
                         log.flush()
@@ -1126,14 +1259,45 @@ class Workflow:
                         else:
                             retry_prompt = prompt
                         invocation = command + [retry_prompt]
-                        process = subprocess.Popen(invocation, stdin=subprocess.DEVNULL, stdout=log,
-                            stderr=subprocess.STDOUT, start_new_session=True,
-                            env={**os.environ, 'UV_CACHE_DIR': str(cache / 'uv'), 'HF_HOME': str(cache / 'huggingface')},
-                            **({'cwd': process_cwd} if process_cwd else {}))
+                        log_offset = log_path.stat().st_size
+                        observed_work = Path(process_cwd) if process_cwd else folder / 'work'
+                        input_snapshot = workspace_snapshot(observed_work)
+                        invocation_started_at = time.time()
+                        started_monotonic = time.monotonic()
+                        try:
+                            process = subprocess.Popen(invocation, stdin=subprocess.DEVNULL, stdout=log,
+                                stderr=subprocess.STDOUT, start_new_session=True,
+                                env={**os.environ, 'UV_CACHE_DIR': str(cache / 'uv'), 'HF_HOME': str(cache / 'huggingface')},
+                                **({'cwd': process_cwd} if process_cwd else {}))
+                        except OSError as exc:
+                            receipt = {'attempt': attempt + 1, 'startedAt': invocation_started_at,
+                                       'finishedAt': time.time(), 'durationSeconds': round(time.monotonic() - started_monotonic, 3),
+                                       'status': 'failed', 'failureCategory': 'executor_start_failure',
+                                       'error': str(exc), 'resumeMode': 'session' if process_cwd else 'fresh',
+                                       'requestContractHash': contract_hash, 'contextSources': context_sources,
+                                       'usage': usage_totals(log_path, log_offset),
+                                       'usageBefore': cumulative_before, 'usageAfter': cumulative_before,
+                                       'changedFiles': [], 'changedFileCount': 0, 'outputBytes': 0}
+                            with invocation_path.open('a', encoding='utf-8') as receipts:
+                                receipts.write(json.dumps(receipt, ensure_ascii=False) + '\n')
+                            raise
                         self.processes[pid] = process
-                        atomic_json(folder / 'execution.json', {'pid': process.pid, 'startedAt': time.time(), 'attempt': attempt + 1})
+                        atomic_json(folder / 'execution.json', {'pid': process.pid, 'startedAt': invocation_started_at,
+                                    'attempt': attempt + 1, 'requestContractHash': contract_hash,
+                                    'contextSources': context_sources, 'logOffset': log_offset,
+                                    'inputSnapshot': input_snapshot, 'receiptWritten': False,
+                                    'resumeMode': 'session' if process_cwd else 'fresh'})
                     while process.poll() is None:
-                        found_id = session_from_log(folder / 'agent.log')
+                        try:
+                            with log_path.open('rb') as stream:
+                                stream.seek(log_offset)
+                                delta = stream.read(131072).decode('utf-8', errors='replace')
+                            found_id = next((m.group(1) for m in re.finditer(r'"type"\s*:\s*"thread.started"[^\n]*?"(?:thread_id|session_id)"\s*:\s*"([0-9a-fA-F-]{36})"', delta)), None)
+                            if not found_id:
+                                match = re.search(r'\bsession id:\s*([0-9a-fA-F-]{36})\b', delta)
+                                found_id = match.group(1) if match else None
+                        except OSError:
+                            found_id = None
                         if found_id:
                             session_id = found_id
                             if not session_cwd:
@@ -1152,8 +1316,17 @@ class Workflow:
                             raise ValueError('制作已停止，已验收章节保留')
                         time.sleep(1)
                     code = process.wait()
-                text = (folder / 'agent.log').read_text(encoding='utf-8', errors='replace')
-                found_id = session_from_log(folder / 'agent.log')
+                with log_path.open('rb') as stream:
+                    stream.seek(log_offset)
+                    invocation_bytes = stream.read()
+                text = invocation_bytes.decode('utf-8', errors='replace')
+                output_snapshot = workspace_snapshot(Path(process_cwd) if process_cwd else folder / 'work')
+                changed = changed_paths(input_snapshot, output_snapshot)
+                invocation_usage = usage_totals(log_path, log_offset)
+                cumulative_after = usage_add(cumulative_before, invocation_usage)
+                match = re.search(r'"type"\s*:\s*"thread.started"[^\n]*?"(?:thread_id|session_id)"\s*:\s*"([0-9a-fA-F-]{36})"', text)
+                legacy_match = re.search(r'\bsession id:\s*([0-9a-fA-F-]{36})\b', text)
+                found_id = match.group(1) if match else legacy_match.group(1) if legacy_match else session_id
                 if found_id:
                     session_id = found_id
                     if not session_cwd:
@@ -1161,6 +1334,27 @@ class Workflow:
                     persist_session(session_id, session_cwd)
                 with (folder.parent.parent / 'agent.log').open('a', encoding='utf-8') as combined:
                     combined.write('\n--- ' + folder.name + ' ---\n' + text[-18000:])
+                receipt = {'attempt': attempt + 1, 'startedAt': invocation_started_at,
+                           'finishedAt': time.time(), 'durationSeconds': round(time.monotonic() - started_monotonic, 3),
+                           'status': 'succeeded' if not code else 'failed',
+                           'failureCategory': None if not code else ('model_service_failure' if re.search(r'"type"\s*:\s*"upstream_error"', text) else 'agent_execution_failure'),
+                           'returnCode': code, 'resumeMode': 'session' if process_cwd else 'fresh',
+                           'sessionId': session_id, 'requestContractHash': contract_hash,
+                           'contextSources': context_sources, 'usage': invocation_usage,
+                           'usageBefore': cumulative_before, 'usageAfter': cumulative_after,
+                           'changedFileCount': len(changed), 'changedFiles': changed[:100],
+                           'omittedChangedFileCount': max(0, len(changed) - 100), 'outputBytes': len(invocation_bytes)}
+                with invocation_path.open('a', encoding='utf-8') as receipts:
+                    receipts.write(json.dumps(receipt, ensure_ascii=False) + '\n')
+                execution_path = folder / 'execution.json'
+                try:
+                    execution = json.loads(execution_path.read_text(encoding='utf-8'))
+                    if execution.get('attempt') == attempt + 1:
+                        execution['receiptWritten'] = True
+                        atomic_json(execution_path, execution)
+                except (OSError, ValueError):
+                    pass
+                cumulative_before = cumulative_after
                 if not code:
                     if process_cwd and session_cwd:
                         source = Path(session_cwd)

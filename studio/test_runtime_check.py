@@ -6,8 +6,24 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from runtime_check import structured_runtime_failures
+
 
 class RuntimeContractTest(unittest.TestCase):
+    def test_runtime_errors_have_stable_structured_rule_evidence(self):
+        failures = structured_runtime_failures([
+            'Narration file/timing mismatch: ch03/index.html:arrival file 8.736s, timing 25.400s',
+            'Narration/timeline mismatch: ch03/index.html:arrival voice 8.74s, timeline 25.40s (+16.06s beyond Papermorph normal hold)',
+            'paperCam requires baked layer arrays: ch03/index.html',
+        ], 'ch03')
+        self.assertEqual([item['ruleId'] for item in failures], [
+            'audio.duration-mismatch', 'audio.timeline-overrun', 'scene.baked-layer-manifest'])
+        self.assertEqual(failures[0]['beat'], 'arrival')
+        self.assertEqual(failures[0]['expected']['audioDurationSeconds'], 25.4)
+        self.assertEqual(failures[0]['actual']['audioDurationSeconds'], 8.736)
+        self.assertEqual(failures[1]['expected']['overrunSecondsAtMost'], 1.0)
+        self.assertEqual(failures[2]['relatedFiles'], ['ch03/index.html'])
+
     @unittest.skipUnless(shutil.which('uv') and shutil.which('ffmpeg'), 'uv and ffmpeg are required for browser acceptance')
     def test_baked_layers_and_template_text(self):
         with tempfile.TemporaryDirectory() as temp:

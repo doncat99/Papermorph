@@ -105,6 +105,24 @@ const actor=cutPuppet(document.querySelector('#stage'),'hero');function seek(){e
             if not succeeds:
                 self.assertIn('Selected cast', report.read_text())
 
+        page.write_text(template.replace('MOTION', '0').replace('OPACITY', '1'))
+        failed = subprocess.run(command, capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(failed.returncode, 0)
+        failure = json.loads(report.read_text())['failures'][0]
+        self.assertEqual(failure['ruleId'], 'cast.articulated-part-motion')
+        self.assertTrue(failure['file'])
+        focus_path = fixture.root / 'focus.json'
+        focus_path.write_text(json.dumps(failure))
+        page.write_text(template.replace('MOTION', 't*8').replace('OPACITY', '1'))
+        focused = subprocess.run(command + ['--focus-failure', str(focus_path)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(focused.returncode, 0, focused.stdout + focused.stderr)
+
+        missing_target = dict(failure, beat='not-a-real-beat')
+        focus_path.write_text(json.dumps(missing_target))
+        missing = subprocess.run(command + ['--focus-failure', str(focus_path)], capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn('could not observe', ' '.join(json.loads(report.read_text())['errors']))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -4,7 +4,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from production import Production, checkpoint_files, codex_session_history, codex_session_id, protected
+from production import (Production, chapter_request, checkpoint_files, codex_session_history,
+                        codex_session_id, failure_category, protected, validate_shot_plan)
 
 
 class ProductionTest(unittest.TestCase):
@@ -30,6 +31,55 @@ class ProductionTest(unittest.TestCase):
         page = dest / 'work/site/book/ch01/index.html'
         page.parent.mkdir(parents=True)
         page.write_text('accepted')
+
+    def test_chapter_request_and_shot_plan_are_scoped_to_selected_assets(self):
+        brief = {
+            'title': 'Book', 'task': 'produce', 'tier': 'picture', 'language': 'en',
+            'audience': 'early readers', 'engine': 'edge', 'voice': 'en-US-AriaNeural',
+            'pacing': 'gentle', 'cast': 'story cast only', 'music': 'quiet strings',
+            'interaction': 'tap to reveal',
+            'plan': {'characters': [{'name': 'Red', 'role': 'hero', 'visualCues': 'red hood'},
+                                    {'name': 'Wolf', 'role': 'wolf', 'visualCues': 'gray wolf'}],
+                     'chapters': [{'title': 'Forest', 'narration': 'Red enters the forest.', 'visual': 'Red meets Wolf.'}]},
+            'narrationAssets': [{'text': 'Red enters the forest.', 'audio': 'red.mp3', 'timing': 'red.json'}],
+            'visualPackage': {'style': 'paper', 'characters': [{'name': 'Red', 'castAssetId': 'cast-red', 'design': 'hood'}],
+                              'sets': [{'name': 'Forest'}, {'name': 'Castle'}],
+                              'props': [{'name': 'Basket'}, {'name': 'Crown'}]},
+        }
+        request = chapter_request(brief, 1)
+        self.assertEqual(len(request['narrationAssets']), 1)
+        self.assertEqual(request['audience'], 'early readers')
+        self.assertEqual(request['voice'], 'en-US-AriaNeural')
+        self.assertNotIn('sources', request)
+        shots = [{'scene': 'Forest', 'shot': 'Red enters', 'framing': 'wide', 'motion': 'walks',
+                  'transition': 'cut', 'motivation': 'establish place', 'castIds': ['cast-red'],
+                  'setNames': ['Forest'], 'propNames': ['Basket'], 'start': 0, 'end': 2}]
+        self.assertEqual(validate_shot_plan(shots, request), 2)
+        shots[0]['castIds'] = ['invented-person']
+        with self.assertRaisesRegex(ValueError, '视觉包之外'):
+            validate_shot_plan(shots, request)
+
+    def test_step_receipt_records_usage_delta_duration_and_failure_attribution(self):
+        def broken(dest):
+            invocation = {'usage': {'input_tokens': 10, 'cached_input_tokens': 8, 'output_tokens': 2,
+                                    'cache_write_input_tokens': 0, 'reasoning_output_tokens': 1, 'turns': 1}}
+            (dest / 'invocations.jsonl').write_text(json.dumps(invocation) + '\n')
+            partial = dest / 'work/site/book/ch01/index.html'
+            partial.parent.mkdir(parents=True)
+            partial.write_text('partial output')
+            raise ValueError('生成结果未通过 Papermorph 静态检查')
+        with self.assertRaisesRegex(ValueError, '静态检查'):
+            self.pipeline.step('chapter', 'chapter', {'story': 'A'}, broken)
+        record = json.loads(self.pipeline.path.read_text())['steps'][0]
+        self.assertEqual(record['failureCategory'], 'artifact_validation_failure')
+        self.assertEqual(record['usage']['input_tokens'], 10)
+        self.assertGreaterEqual(record['durationSeconds'], 0)
+        self.assertEqual(record['outputDelta']['changedFileCount'], 1)
+
+    def test_failure_categories_keep_model_timeout_and_acceptance_distinct(self):
+        self.assertEqual(failure_category('upstream model service failed'), 'model_service_failure')
+        self.assertEqual(failure_category('task timed out'), 'task_timeout')
+        self.assertEqual(failure_category('artistic_acceptance rejected'), 'artistic_acceptance_failure')
 
     def test_codex_session_id_ignores_json_scalar_lines_in_mixed_log(self):
         log = self.root / 'agent.log'
@@ -105,6 +155,8 @@ class ProductionTest(unittest.TestCase):
         session_cwd = self.pipeline.folder / 'steps/shared-design/work'
         def broken(dest):
             self.action(dest)
+            (dest / 'invocations.jsonl').write_text(json.dumps({'usage': {'input_tokens': 40, 'cached_input_tokens': 30,
+                'cache_write_input_tokens': 0, 'output_tokens': 5, 'reasoning_output_tokens': 2, 'turns': 1}}) + '\n')
             saved = json.loads(self.pipeline.path.read_text())
             saved['steps'][0].update(sessionId=session_id, sessionCwd=str(session_cwd))
             self.pipeline.path.write_text(json.dumps(saved))
@@ -118,6 +170,9 @@ class ProductionTest(unittest.TestCase):
         self.assertEqual(record['resumeMode'], 'session')
         self.assertEqual(record['sessionId'], session_id)
         self.assertEqual(record['sessionCwd'], str(session_cwd))
+        self.assertEqual(record['resumedUsage']['input_tokens'], 40)
+        self.assertEqual(record['totalUsageIncludingResume']['input_tokens'], 40)
+        self.assertTrue((retry.folder / 'steps/shared-design/resume-history.jsonl').is_file())
 
     def test_codex_session_retry_sends_only_the_current_step_prompt(self):
         folder = self.root / 'prompt-step'
@@ -268,8 +323,9 @@ class ProductionTest(unittest.TestCase):
                         kit.parent.mkdir(parents=True)
                         kit.write_text('kit')
                     elif instructions.startswith('Plan ONLY'):
-                        self.assertEqual(len(request['plan']['chapters']), 1)
-                        atomic_json(work / 'shot-plans/ch01.json', [dict(scene='room', shot='one', framing='wide', motion='hold', transition='cut', motivation='intro', start=0, end=1)])
+                        self.assertEqual(request['chapterNumber'], 1)
+                        self.assertNotIn('sources', request)
+                        atomic_json(work / 'shot-plans/ch01.json', [dict(scene='room', shot='one', framing='wide', motion='hold', transition='cut', motivation='intro', castIds=[], setNames=[], propNames=[], start=0, end=1)])
                     elif instructions.startswith('Implement ONLY'):
                         self.assertEqual(len(request['narrationAssets']), 1)
                         if tier in ('scroll', 'explore'):
