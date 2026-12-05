@@ -8,6 +8,8 @@ import shutil
 import subprocess
 import sys
 import time
+import threading
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 
@@ -235,11 +237,26 @@ def validate_shot_plan(shots, request):
     return end
 
 
+def shot_duration_evidence(narration_duration, planned_duration):
+    """Keep narration and finished-scene clocks distinct, as Papermorph does."""
+    if (type(narration_duration) not in (int, float) or not math.isfinite(narration_duration)
+            or narration_duration <= 0):
+        return {'classification': 'narration-duration-unavailable',
+                'narrationDurationSeconds': None,
+                'plannedFilmDurationSeconds': round(planned_duration, 3)}
+    return {
+        'classification': 'informational-native-duration',
+        'narrationDurationSeconds': round(narration_duration, 3),
+        'plannedFilmDurationSeconds': round(planned_duration, 3),
+        'differenceSeconds': round(planned_duration - narration_duration, 3),
+    }
+
+
 def failure_category(error):
     message = str(error).casefold()
     if any(token in message for token in ('timed out', 'timeout', '超时')):
         return 'task_timeout'
-    if any(token in message for token in ('chromium', 'firefox', 'browser acceptance unavailable', '宿主浏览器验收不可用', '原生检查执行失败')):
+    if any(token in message for token in ('chromium', 'firefox', 'browser acceptance unavailable', '宿主浏览器验收不可用', '原生检查执行失败', '原生 mp4 导出')):
         return 'executor_start_failure'
     if any(token in message for token in ('acceptance rejected', '艺术验收', 'artistic_acceptance')):
         return 'artistic_acceptance_failure'
@@ -559,6 +576,10 @@ class Production:
 
     def preflight(self):
         missing = [name for name in ('uv', 'node', 'ffprobe', 'ffmpeg') if not shutil.which(name)]
+        try:
+            import PIL  # noqa: F401
+        except ImportError:
+            missing.append('pillow')
         if missing:
             raise ValueError('制作环境缺少: ' + ', '.join(missing))
         command = ['uv', 'run', '--with', 'playwright==1.58.0', 'python', '-c',
@@ -658,7 +679,7 @@ class Production:
         plan_before = checkpoint_files(dest / 'work')
         self.data['steps'][-1]['phase'] = 'shotplan'
         self.save()
-        self.agent(dest, request, f'Plan ONLY chapter {number}, not the rest of the book. Read shared-kit.md and only the required references listed in request.json. Write shot-plans/{chapter_id}.json as an array of objects with scene, shot, framing, motion, transition, motivation, castIds, setNames, propNames, start, end. Each castIds entry must be an exact id from request.json.castOptions; setNames and propNames must be exact names from setOptions and propOptions. Include empty arrays where a shot has no character or prop. Times are seconds in this chapter audio. Cover the full narration duration; specify action and causal continuity. Do not change any site/, books/, content/ or tools/ files in this planning step. No browser or audio generation.')
+        self.agent(dest, request, f'Plan ONLY chapter {number}, not the rest of the book. Read shared-kit.md and only the required references listed in request.json. Write shot-plans/{chapter_id}.json as an array of objects with scene, shot, framing, motion, transition, motivation, castIds, setNames, propNames, start, end. Each castIds entry must be an exact id from request.json.castOptions; setNames and propNames must be exact names from setOptions and propOptions. Include empty arrays where a shot has no character or prop. Times are seconds on the finished chapter film clock, not forced to equal the narration audio clock. Use the approved creative script and aligned word timings to place narration-driven actions; design any additional action, reaction, transition, or held silence for the story rather than padding to a target. Specify action and causal continuity. Do not change any site/, books/, content/ or tools/ files in this planning step. No browser or audio generation.')
         if checkpoint_files(dest / 'work') != plan_before:
             raise ValueError('分镜规划步骤修改了制作文件，未保存此版本')
         if not shot_file.is_file():
@@ -667,8 +688,8 @@ class Production:
         timing = json.loads((dest / 'work' / request['narrationAssets'][0]['timing']).read_text())
         duration = timing.get('dur', timing.get('duration'))
         end = validate_shot_plan(shots, request)
-        if duration and abs(end - duration) > .6:
-            raise ValueError('分镜总时长与已对齐旁白不一致')
+        self.data['steps'][-1]['shotDurationEvidence'] = shot_duration_evidence(duration, end)
+        self.save()
         self.data['steps'][-1]['phase'] = 'authoring'
         self.save()
         cast_ids = {cast_id for shot in shots for cast_id in shot['castIds']}
@@ -806,6 +827,171 @@ class Production:
             report['passed'] = False
         atomic_json(path, report)
 
+    def export_video_review(self, dest):
+        """Export the native MP4/SRT once for the post-director review round.
+
+        This is deliberately outside check_artifact(): exporting is expensive and
+        Papermorph's review contract calls for it only after the first evidence
+        pass.  The native exporter remains the source of truth for video timing.
+        """
+        # Papermorph's exported-video second director round is a film review
+        # contract.  Lessons and picture books still get the native page
+        # checks/contact sheets; they do not inherit film-only audio review
+        # requirements merely because an MP4 can be generated for them.
+        if self.brief['tier'] not in ('documentary', 'shorts'):
+            return
+        from workflow import ROOT, output_book, atomic_json
+        book = output_book(dest / 'work')
+        completed = set(self.data.get('completedChapters') or [])
+        chapters = sorted(
+            p.parent.name for p in book.glob('ch[0-9][0-9]/index.html')
+            if int(p.parent.name[2:]) in completed
+        )
+        if not chapters:
+            raise ValueError('Papermorph 原生视频复审缺少可导出的章节')
+        evidence = dest / 'work/review-evidence/exported-video'
+        evidence.mkdir(parents=True, exist_ok=True)
+        class QuietHandler(SimpleHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+        http = ThreadingHTTPServer(('127.0.0.1', 0),
+                                   lambda *args, **kwargs: QuietHandler(*args, directory=str(book.parent), **kwargs))
+        thread = threading.Thread(target=http.serve_forever, daemon=True)
+        thread.start()
+        receipts = []
+        try:
+            url = f'http://127.0.0.1:{http.server_port}/{book.name}/'
+            for chapter in chapters:
+                command = ['uv', 'run', '--with', 'playwright==1.58.0', '--with', 'numpy', 'python',
+                           str(ROOT / '.claude/skills/papermorph/scripts/export.py'), chapter,
+                           '--url', url, '--out', str(evidence), '--captions', '--lufs', '-14']
+                try:
+                    result = subprocess.run(command, capture_output=True, text=True, timeout=1800)
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    raise ValueError(f'Papermorph 原生 MP4 导出执行失败（{chapter}）: {exc}') from exc
+                from native_review import exported_audio_measurement
+                audio_measurement = exported_audio_measurement(result.stdout + result.stderr)
+                receipt = {'chapter': chapter, 'command': command, 'exitCode': result.returncode,
+                           'stdout': result.stdout[-4000:], 'stderr': result.stderr[-4000:]}
+                receipt['audioMeasurement'] = audio_measurement
+                receipts.append(receipt)
+                if result.returncode:
+                    atomic_json(evidence / 'export-receipt.json', {'version': 1, 'passed': False, 'receipts': receipts})
+                    raise ValueError(f'Papermorph 原生 MP4 导出失败（{chapter}）: {(result.stderr or result.stdout)[-1200:]}')
+                if audio_measurement is None:
+                    atomic_json(evidence / 'export-receipt.json', {'version': 1, 'passed': False, 'receipts': receipts})
+                    raise ValueError(f'Papermorph 原生 MP4 导出缺少 AAC 响度测量（{chapter}）')
+                mp4, srt = evidence / f'{chapter}.mp4', evidence / f'{chapter}.srt'
+                if not mp4.is_file() or not srt.is_file():
+                    atomic_json(evidence / 'export-receipt.json', {'version': 1, 'passed': False, 'receipts': receipts})
+                    raise ValueError(f'Papermorph 原生 MP4 导出产物不完整（{chapter}）')
+                frames = evidence / 'frames' / chapter
+                frames.mkdir(parents=True, exist_ok=True)
+                frame_result = subprocess.run(['ffmpeg', '-y', '-v', 'error', '-i', str(mp4), '-vf', 'fps=2',
+                                               '-q:v', '3', str(frames / 'frame-%04d.jpg')], capture_output=True, text=True, timeout=600)
+                if frame_result.returncode or not any(frames.glob('frame-*.jpg')):
+                    raise ValueError(f'MP4 帧证据生成失败（{chapter}）: {(frame_result.stderr or frame_result.stdout)[-1200:]}')
+                frame_paths = sorted(frames.glob('frame-*.jpg'))
+                duration_result = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
+                                                  '-of', 'default=nokey=1:noprint_wrappers=1', str(mp4)],
+                                                 capture_output=True, text=True, timeout=30)
+                if duration_result.returncode:
+                    raise ValueError(f'MP4 时长证据读取失败（{chapter}）: {duration_result.stderr[-1200:]}')
+                from PIL import Image, ImageDraw
+                tile_w, tile_h, label_h, columns = 320, 220, 28, 4
+                sheet_dir = frames.parent / 'contact-sheets'
+                sheet_dir.mkdir(parents=True, exist_ok=True)
+                frame_index = []
+                for index, frame_path in enumerate(frame_paths):
+                    timestamp = round(index / 2, 3)
+                    frame_index.append({'file': frame_path.name, 'timestampSeconds': timestamp})
+                for sheet_number, offset in enumerate(range(0, len(frame_paths), 16), start=1):
+                    batch = frame_paths[offset:offset + 16]
+                    rows = (len(batch) + columns - 1) // columns
+                    sheet = Image.new('RGB', (columns * tile_w, rows * (tile_h + label_h)), '#f5f4ef')
+                    draw = ImageDraw.Draw(sheet)
+                    for cell, frame_path in enumerate(batch):
+                        image = Image.open(frame_path).convert('RGB')
+                        image.thumbnail((tile_w, tile_h))
+                        x, y = (cell % columns) * tile_w, (cell // columns) * (tile_h + label_h)
+                        sheet.paste(image, (x + (tile_w - image.width) // 2, y))
+                        time_at = round((offset + cell) / 2, 3)
+                        draw.text((x + 8, y + tile_h + 4), f'{chapter} · {time_at:.1f}s', fill='#17211e')
+                    sheet.save(sheet_dir / f'{chapter}-{sheet_number:03d}.jpg', quality=88)
+                atomic_json(frames / 'frame-index.json', {'fps': 2, 'durationSeconds': float(duration_result.stdout.strip()),
+                                                          'frames': frame_index})
+                receipt.update(mp4=str(mp4.relative_to(dest / 'work')), srt=str(srt.relative_to(dest / 'work')),
+                               frames=str(frames.relative_to(dest / 'work')),
+                               contactSheets=str(sheet_dir.relative_to(dest / 'work')),
+                               durationSeconds=float(duration_result.stdout.strip()), frameCount=len(frame_paths))
+        finally:
+            http.shutdown()
+            thread.join(timeout=5)
+        media = [evidence / f"{receipt['chapter']}.mp4" for receipt in receipts]
+        transcript = evidence / 'audio-transcript.json'
+        transcript_command = ['uv', 'run', '--with', 'faster-whisper', '--with', 'numpy', 'python',
+                              str(ROOT / 'studio/transcribe_export.py'), '--language', self.brief['language'],
+                              '--out', str(transcript), *map(str, media)]
+        transcription = subprocess.run(transcript_command, capture_output=True, text=True, timeout=1800)
+        if transcription.returncode or not transcript.is_file():
+            atomic_json(evidence / 'export-receipt.json', {'version': 1, 'passed': False, 'receipts': receipts,
+                                                           'audioTranscript': {'command': transcript_command,
+                                                                              'stdout': transcription.stdout[-4000:],
+                                                                              'stderr': transcription.stderr[-4000:]}})
+            raise ValueError(f'Papermorph 导出视频音频逐词转写失败: {(transcription.stderr or transcription.stdout)[-1200:]}')
+        atomic_json(evidence / 'export-receipt.json', {'version': 1, 'passed': True, 'receipts': receipts,
+                                                       'reviewRound': 'exported-video',
+                                                       'audioTranscript': str(transcript.relative_to(dest / 'work'))})
+
+    def video_director(self, dest):
+        """Run the second, report-only director pass on exported-video frames."""
+        from workflow import atomic_json
+        evidence = dest / 'work/review-evidence/exported-video'
+        exported = self.folder / 'steps/video-export/work/review-evidence/exported-video'
+        if exported.is_dir() and not evidence.exists():
+            evidence.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(exported, evidence)
+        first_report = self.folder / 'steps/director/work/director-review.json'
+        request = {'title': self.brief['title'], 'language': self.brief['language'], 'tier': self.brief['tier'],
+                   'plan': {**self.brief['plan'], 'chapters': self.brief['plan']['chapters'][:self.data['totalChapters']]},
+                   'visualPackage': self.brief['visualPackage'], 'evidenceDirectory': 'review-evidence/exported-video',
+                   'firstDirectorReview': json.loads(first_report.read_text(encoding='utf-8'))}
+        before = checkpoint_files(dest / 'work')
+        self.agent(dest, request, 'Act as a fresh independent director reviewing the exported Papermorph documentary/short MP4 as a viewer. This is the REQUIRED SECOND ROUND after the contact-sheet pass. Do not alter production files. Inspect exported-video/export-receipt.json, audio-transcript.json (Whisper word times from the exported AAC), all timestamp-labelled contact sheets in exported-video/contact-sheets, frame-index.json and the matching SRT for each chapter; inspect the full-size first frame and individual frames around any suspected defect. Samples are every 0.5 seconds and frame-index.json maps exact timestamps. Compare the independently heard words and their times—not only SRT text—with the approved script, frame time, captions, sources, visual continuity, occlusion and pacing. Check the exported AAC integrated LUFS/true peak measurement against the film delivery target and verify any surprising result before reporting it. The transcript and loudness are evidence, not automatic pass/fail judgments; account for Whisper uncertainty and check suspected lag against silences. Report only concrete defects with chapter, shot or timestamp and a specific fix. Write video-director-review.json as {"passed":boolean,"summary":string,"findings":[{"chapter":integer,"shot":string,"timestamp":number,"severity":"blocking"|"suggestion","description":string}]}. Do not invent defects, do not launch browsers, and do not create new media.')
+        if checkpoint_files(dest / 'work') != before:
+            raise ValueError('导出视频导演审查改动了制作文件，审查结果无效')
+        path = dest / 'work/video-director-review.json'
+        if not path.is_file():
+            raise ValueError('导出视频导演审查没有生成结构化报告')
+        report = json.loads(path.read_text(encoding='utf-8'))
+        if type(report.get('passed')) is not bool or not isinstance(report.get('summary'), str) or not report['summary'].strip() or not isinstance(report.get('findings'), list):
+            raise ValueError('导出视频导演审查报告格式无效')
+        frame_indexes = {}
+        for index_path in (evidence / 'frames').glob('*/frame-index.json'):
+            try:
+                chapter_number = int(index_path.parent.name[2:])
+                index = json.loads(index_path.read_text(encoding='utf-8'))
+                duration = float(index['durationSeconds'])
+            except (OSError, ValueError, TypeError, KeyError):
+                raise ValueError('导出视频导演审查证据中的帧索引无效')
+            if duration <= 0:
+                raise ValueError('导出视频导演审查证据中的视频时长无效')
+            frame_indexes[chapter_number] = duration
+        for finding in report['findings']:
+            if (not isinstance(finding, dict) or finding.get('severity') not in ('blocking', 'suggestion')
+                    or type(finding.get('chapter')) is not int or not 1 <= finding['chapter'] <= self.data['totalChapters']
+                    or not isinstance(finding.get('description'), str) or not finding['description'].strip()
+                    or not isinstance(finding.get('timestamp'), (int, float))
+                    or isinstance(finding.get('timestamp'), bool)
+                    or finding['chapter'] not in frame_indexes
+                    or not 0 <= finding['timestamp'] <= frame_indexes[finding['chapter']]):
+                raise ValueError('导出视频导演审查问题缺少章节、时间或具体证据')
+            finding['status'] = 'open'
+        if any(f['severity'] == 'blocking' for f in report['findings']):
+            report['passed'] = False
+        atomic_json(path, report)
+        return report
+
     def run(self):
         from workflow import atomic_json
         self.data['totalChapters'] = len(self.brief['plan']['chapters']) if self.brief['task'] == 'continue' or (self.brief['task'] == 'revise' and self.state.get('artifact', {}).get('scope') == 'complete') else 1
@@ -888,6 +1074,13 @@ class Production:
             raise
         self.step('director', 'director', {'technicalEvidence': json.loads((self.folder / 'runtime-check.json').read_text())}, self.director)
         report = json.loads((self.folder / 'steps/director/work/director-review.json').read_text())
+        if self.brief['tier'] in ('documentary', 'shorts'):
+            self.step('video-export', 'video_export', {'chapters': self.data['totalChapters'], 'nativeExporter': True}, self.export_video_review)
+            self.step('video-director', 'video_director', {'exportedVideoReview': True}, self.video_director)
+            video_report = json.loads((self.folder / 'steps/video-director/work/video-director-review.json').read_text())
+            report['passed'] = bool(report['passed'] and video_report['passed'])
+            report['summary'] += '\n\n导出视频复审：' + video_report['summary']
+            report['findings'].extend([{**finding, 'reviewRound': 'exported-video'} for finding in video_report['findings']])
         report['artifactFingerprint'] = result['artifact']['verification']['fingerprint']
         atomic_json(self.folder / 'director-review.json', report)
         result['artifact']['directorReport'] = report

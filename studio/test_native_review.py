@@ -4,10 +4,21 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from native_review import run_review
+from native_review import exported_audio_measurement, run_review
 
 
 class NativeReviewTest(unittest.TestCase):
+    def test_parses_final_aac_measurement_not_pre_encode_mix(self):
+        output = ('loudness -18.2 LUFS, -1.1 dBTP as the page mixes it; levelled to -14.1 LUFS, -1.5 dBTP\n'
+                  'export/ch03.mp4: -14.0 LUFS, -1.4 dBTP after the AAC encode\n')
+        self.assertEqual(exported_audio_measurement(output), {
+            'file': 'export/ch03.mp4', 'integratedLufs': -14.0,
+            'truePeakDbtp': -1.4, 'source': 'papermorph-export-aac-measurement',
+        })
+
+    def test_missing_aac_measurement_is_unknown(self):
+        self.assertIsNone(exported_audio_measurement('the mix is silent (no clip, effect or music sounds): not levelled'))
+
     def test_original_tools_and_evidence_are_preserved(self):
         with tempfile.TemporaryDirectory() as temp, patch('native_review.subprocess.run') as run:
             run.return_value = subprocess.CompletedProcess([], 0, 'still: 3-6s\n', '')

@@ -58,10 +58,12 @@ def generate_character_concepts(project_dir, character, style, *, feedback='', a
     )
     puppet_type = str(character.get('puppetType', 'figurePuppet'))
     prompt = (
-        'Create one polished character-design turnaround for a Papermorph picture-book puppet. '
+        'Create one polished character-design turnaround for a Papermorph picture-book character. '
         'Show exactly one character in three full-body views side by side: front, three-quarter, and profile. '
         'Keep identity, costume, proportions, colors, and accessories identical in all views. '
-        'Warm cream paper background, refined cut-paper illustration, clean readable silhouette, soft studio light. '
+        'Follow the supplied project visual direction as the controlling art style for rendering, materials, line, '
+        'lighting, palette, and background; do not introduce a different illustration medium or paper texture. '
+        'Use a quiet, uncluttered presentation backdrop that belongs to that style and keeps the silhouette readable. '
         'No labels, no lettering, no border, no extra characters, no scene or props unrelated to the character. '
         f'Project visual direction: {style}\nSelected production form: {puppet_type}. '
         'Make the character design visibly compatible with this form while preserving its identity.\n'

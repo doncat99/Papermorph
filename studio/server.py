@@ -67,12 +67,21 @@ def require_cast_design_package(state):
         raise ValueError('角色设定与当前故事不一致，请重新生成角色造型基础：' + str(exc)) from exc
 
 
-def _zip_tree(root, archive, prefix=''):
+def workflow_tts_workspace(project_id, language):
+    """Keep Papermorph's per-beat TTS cache across failed Studio requests."""
+    folder = FLOW.folder(project_id) / '.tts-work'
+    output = folder / 'audio'
+    output.mkdir(parents=True, exist_ok=True)
+    return folder / f'narration.{language}.json', output
+
+
+def _zip_tree(root, archive, prefix='', exclude=None):
     root = Path(root).resolve()
+    excluded = {Path(item).resolve() for item in (exclude or ())}
     for file in sorted(root.rglob('*')):
         if file.is_symlink():
             raise ValueError('交付目录包含符号链接')
-        if file.is_file():
+        if file.is_file() and file.resolve() not in excluded:
             archive.write(file, Path(prefix) / file.relative_to(root))
 
 
@@ -87,14 +96,38 @@ def _run_native(command, label, timeout=1800):
     return result
 
 
+DELIVERY_FORMATS_BY_TIER = {
+    # Reader-paced pages are validated and delivered by their native kits;
+    # they have no engine clock or chapter export bridge.
+    'scroll': frozenset({'static'}),
+    'explore': frozenset({'static'}),
+    # Engine-backed tiers can use Papermorph's native renderer/exporter.
+    'picture': frozenset({'static', 'mp4', 'srt'}),
+    'documentary': frozenset({'static', 'mp4', 'srt'}),
+    'shorts': frozenset({'static', 'mp4', 'srt'}),
+    # Learning packaging is a course capability, not a universal book export.
+    'lesson': frozenset({'static', 'mp4', 'srt', 'scorm', 'item-bank'}),
+}
+
+
+def delivery_formats_for_tier(tier):
+    """Return only delivery formats supported by the native tier contract."""
+    return DELIVERY_FORMATS_BY_TIER.get(tier, frozenset())
+
+
 def build_delivery_bundle(project, state, formats):
     """Build a truthful, self-describing delivery archive using Papermorph tools."""
     if not isinstance(formats, list) or not formats:
         formats = ['static']
-    allowed = {'static', 'mp4', 'srt', 'scorm', 'item-bank'}
+    # Unknown/legacy tiers fail closed; never infer course capabilities and
+    # accidentally offer SCORM or item banks to an unrelated book type.
+    tier = (state.get('intake') or {}).get('tier')
+    allowed = delivery_formats_for_tier(tier)
+    if not allowed:
+        raise ValueError('作品类型缺失或不受支持，无法确定可用交付格式')
     unknown = [item for item in formats if item not in allowed]
     if unknown:
-        raise ValueError('不支持的交付格式: ' + ', '.join(unknown))
+        raise ValueError('不支持的交付格式（当前作品类型不支持）: ' + ', '.join(unknown))
     formats = list(dict.fromkeys(formats))
     base = FLOW.require_verified(project['id'], state)
     book = base.resolve()
@@ -152,7 +185,11 @@ def build_delivery_bundle(project, state, formats):
             files = sorted(scorm_dir.glob('*.zip'))
             if not files:
                 raise ValueError('SCORM 未生成 ZIP')
-            statuses['scorm'] = {'status': 'ready', 'file': f'scorm/{files[0].name}'}
+            _run_native(['uv', 'run', '--with', 'playwright==1.58.0', 'python',
+                         str(ROOT / '.claude/skills/papermorph/assets/scorm/test/check_scorm.py'), str(files[0])],
+                        'SCORM 模拟 LMS 验收 ', timeout=600)
+            statuses['scorm'] = {'status': 'ready', 'file': f'scorm/{files[0].name}',
+                                 'validation': 'mock-lms-session-completion-resume'}
 
         if 'item-bank' in formats:
             banks = sorted((work_root / 'books' / slug / 'items').glob('ch*.items.json'))
@@ -174,7 +211,9 @@ def build_delivery_bundle(project, state, formats):
         (delivery / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
         total = delivery / 'delivery.zip'
         with zipfile.ZipFile(total, 'w', zipfile.ZIP_DEFLATED) as archive:
-            _zip_tree(delivery, archive)
+            # The archive is created inside the staging directory; exclude it
+            # from its own input so delivery remains finite and reproducible.
+            _zip_tree(delivery, archive, exclude=(total,))
         return total.read_bytes(), manifest
     finally:
         shutil.rmtree(delivery, ignore_errors=True)
@@ -416,29 +455,26 @@ class Handler(BaseHTTPRequestHandler):
                 if not pending:
                     return self.respond(200, state)
                 voice = data.get('voice') or state.get('intake', {}).get('voice') or ('af_heart' if engine == 'kokoro' else 'zh-CN-XiaoxiaoNeural' if language == 'zh' else 'en-US-JennyNeural')
-                with tempfile.TemporaryDirectory() as temp:
-                    tmp = Path(temp)
-                    source = tmp / f'narration.{language}.json'
-                    beats = {f'ch{index + 1:02d}': chapters[index]['narration'].strip() for index in pending}
-                    source.write_text(json.dumps({'engine': engine, 'voice': voice, 'rate': '+0%', 'beats': beats}, ensure_ascii=False), encoding='utf-8')
-                    output = tmp / 'audio'
-                    command = ['uv', 'run'] + (['--python', '3.12', '--with', 'kokoro'] if engine == 'kokoro' else ['--with', 'edge-tts'])
-                    command += ['python', str(ROOT / '.claude/skills/papermorph/scripts/tts.py'), str(source), str(output)]
-                    result = subprocess.run(command, capture_output=True, text=True, timeout=3600)
-                    if result.returncode:
-                        raise ValueError((result.stderr or result.stdout)[-2000:] or f'{engine} 旁白生成失败')
-                    cache = json.loads(source.with_suffix('.timings.json').read_text(encoding='utf-8'))
-                    generated = []
-                    for index in pending:
-                        chapter_id = f'ch{index + 1:02d}'
-                        entry = cache.get(chapter_id) or {}
-                        words = entry.get('words') or []
-                        audio_path = output / f'{chapter_id}.mp3'
-                        if not words or not audio_path.is_file():
-                            raise ValueError(f'第 {index + 1} 章没有生成有效音频和逐词时间')
-                        timing = {key: entry[key] for key in ('dur', 'marks', 'cues', 'words') if key in entry}
-                        timing.update(alignment='aligned', method=engine)
-                        generated.append((index, chapters[index]['narration'].strip(), audio_path.read_bytes(), timing))
+                source, output = workflow_tts_workspace(project['id'], language)
+                beats = {f'ch{index + 1:02d}': chapters[index]['narration'].strip() for index in pending}
+                source.write_text(json.dumps({'engine': engine, 'voice': voice, 'rate': '+0%', 'beats': beats}, ensure_ascii=False), encoding='utf-8')
+                command = ['uv', 'run'] + (['--python', '3.12', '--with', 'kokoro'] if engine == 'kokoro' else ['--with', 'edge-tts'])
+                command += ['python', str(ROOT / '.claude/skills/papermorph/scripts/tts.py'), str(source), str(output)]
+                result = subprocess.run(command, capture_output=True, text=True, timeout=3600)
+                if result.returncode:
+                    raise ValueError((result.stderr or result.stdout)[-2000:] or f'{engine} 旁白生成失败')
+                cache = json.loads(source.with_suffix('.timings.json').read_text(encoding='utf-8'))
+                generated = []
+                for index in pending:
+                    chapter_id = f'ch{index + 1:02d}'
+                    entry = cache.get(chapter_id) or {}
+                    words = entry.get('words') or []
+                    audio_path = output / f'{chapter_id}.mp3'
+                    if not words or not audio_path.is_file():
+                        raise ValueError(f'第 {index + 1} 章没有生成有效音频和逐词时间')
+                    timing = {key: entry[key] for key in ('dur', 'marks', 'cues', 'words') if key in entry}
+                    timing.update(alignment='aligned', method=engine)
+                    generated.append((index, chapters[index]['narration'].strip(), audio_path.read_bytes(), timing))
                 target_dir = FLOW.folder(project['id']) / 'narration'
                 target_dir.mkdir(parents=True, exist_ok=True)
                 for index, narration, audio_bytes, timing in generated:
@@ -473,24 +509,21 @@ class Handler(BaseHTTPRequestHandler):
                 if engine in ('edge', 'kokoro'):
                     if engine == 'kokoro' and language != 'en':
                         raise ValueError('Kokoro 的逐词时间目前仅支持英文，请改用 Edge')
-                    with tempfile.TemporaryDirectory() as temp:
-                        tmp = Path(temp)
-                        source = tmp / f'narration.{language}.json'
-                        source.write_text(json.dumps({'engine': engine, 'voice': voice, 'rate': '+0%', 'beats': {chapter_id: narration}}, ensure_ascii=False), encoding='utf-8')
-                        output = tmp / 'audio'
-                        command = ['uv', 'run'] + (['--python', '3.12', '--with', 'kokoro'] if engine == 'kokoro' else ['--with', 'edge-tts'])
-                        command += ['python', str(ROOT / '.claude/skills/papermorph/scripts/tts.py'), str(source), str(output)]
-                        result = subprocess.run(command, capture_output=True, text=True, timeout=900)
-                        if result.returncode:
-                            raise ValueError((result.stderr or result.stdout)[-2000:] or f'{engine} 旁白生成失败')
-                        cache = json.loads(source.with_suffix('.timings.json').read_text(encoding='utf-8'))
-                        entry = cache.get(chapter_id) or {}
-                        words = entry.get('words') or []
-                        if not words or not (output / f'{chapter_id}.mp3').is_file():
-                            raise ValueError('语音引擎没有返回音频和逐词时间')
-                        timing = {key: entry[key] for key in ('dur', 'marks', 'cues', 'words') if key in entry}
-                        timing.update(alignment='aligned', method=engine)
-                        audio_bytes = (output / f'{chapter_id}.mp3').read_bytes()
+                    source, output = workflow_tts_workspace(project['id'], language)
+                    source.write_text(json.dumps({'engine': engine, 'voice': voice, 'rate': '+0%', 'beats': {chapter_id: narration}}, ensure_ascii=False), encoding='utf-8')
+                    command = ['uv', 'run'] + (['--python', '3.12', '--with', 'kokoro'] if engine == 'kokoro' else ['--with', 'edge-tts'])
+                    command += ['python', str(ROOT / '.claude/skills/papermorph/scripts/tts.py'), str(source), str(output)]
+                    result = subprocess.run(command, capture_output=True, text=True, timeout=900)
+                    if result.returncode:
+                        raise ValueError((result.stderr or result.stdout)[-2000:] or f'{engine} 旁白生成失败')
+                    cache = json.loads(source.with_suffix('.timings.json').read_text(encoding='utf-8'))
+                    entry = cache.get(chapter_id) or {}
+                    words = entry.get('words') or []
+                    if not words or not (output / f'{chapter_id}.mp3').is_file():
+                        raise ValueError('语音引擎没有返回音频和逐词时间')
+                    timing = {key: entry[key] for key in ('dur', 'marks', 'cues', 'words') if key in entry}
+                    timing.update(alignment='aligned', method=engine)
+                    audio_bytes = (output / f'{chapter_id}.mp3').read_bytes()
                 elif data.get('data'):
                     name = data.get('name', '')
                     ext = Path(name).suffix.lower()

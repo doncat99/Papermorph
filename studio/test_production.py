@@ -5,7 +5,8 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from production import (Production, chapter_request, checkpoint_files, codex_session_history,
-                        codex_session_id, failure_category, protected, validate_shot_plan)
+                        codex_session_id, failure_category, protected, shot_duration_evidence,
+                        validate_shot_plan)
 
 
 class ProductionTest(unittest.TestCase):
@@ -82,6 +83,16 @@ class ProductionTest(unittest.TestCase):
                   'transition': 'cut', 'motivation': 'show disguise', 'castIds': ['cast-01'],
                   'setNames': ['Bedroom'], 'propNames': ['bed-blanket'], 'start': 0, 'end': 1}]
         self.assertEqual(validate_shot_plan(shots, request), 1)
+
+    def test_shot_duration_is_diagnostic_not_a_native_failure_threshold(self):
+        evidence = shot_duration_evidence(8.736, 25.4)
+        self.assertEqual(evidence, {
+            'classification': 'informational-native-duration',
+            'narrationDurationSeconds': 8.736,
+            'plannedFilmDurationSeconds': 25.4,
+            'differenceSeconds': 16.664,
+        })
+        self.assertEqual(shot_duration_evidence(None, 3)['classification'], 'narration-duration-unavailable')
 
     def test_step_receipt_records_usage_delta_duration_and_failure_attribution(self):
         def broken(dest):
@@ -425,7 +436,7 @@ class ProductionTest(unittest.TestCase):
                     elif instructions.startswith('Plan ONLY'):
                         self.assertEqual(request['chapterNumber'], 1)
                         self.assertNotIn('sources', request)
-                        atomic_json(work / 'shot-plans/ch01.json', [dict(scene='room', shot='one', framing='wide', motion='hold', transition='cut', motivation='intro', castIds=[], setNames=[], propNames=[], start=0, end=1)])
+                        atomic_json(work / 'shot-plans/ch01.json', [dict(scene='room', shot='one', framing='wide', motion='hold', transition='cut', motivation='intro', castIds=[], setNames=[], propNames=[], start=0, end=2)])
                     elif instructions.startswith('Implement ONLY'):
                         self.assertEqual(len(request['narrationAssets']), 1)
                         if tier in ('scroll', 'explore'):
@@ -436,18 +447,36 @@ class ProductionTest(unittest.TestCase):
                             page.write_text('chapter')
                     elif instructions.startswith('Act as the independent'):
                         atomic_json(work / 'director-review.json', {'passed': True, 'summary': 'Sampled review', 'findings': []})
+                    elif instructions.startswith('Act as a fresh independent'):
+                        atomic_json(work / 'video-director-review.json', {'passed': True, 'summary': 'Exported video review', 'findings': []})
                 def check(pid, state, dest, **kwargs):
                     atomic_json(dest / 'runtime-check.json', {'version': 1, 'passed': True, 'errors': []})
                     return {'artifact': {'verification': {'fingerprint': 'verified'}, 'report': 'technical'}}
                 pipeline.agent = agent
+                def fake_export(dest):
+                    evidence = dest / 'work/review-evidence/exported-video'
+                    (evidence / 'frames/ch01').mkdir(parents=True)
+                    (evidence / 'ch01.mp4').write_bytes(b'mp4')
+                    (evidence / 'ch01.srt').write_text('')
+                    atomic_json(evidence / 'export-receipt.json', {'version': 1, 'passed': True})
+                pipeline.export_video_review = fake_export
                 pipeline.preflight = Mock()
                 self.flow.check_artifact.side_effect = check
                 result = pipeline.run()
                 self.assertTrue(result['artifact']['directorReport']['passed'])
-                self.assertEqual([s['id'] for s in pipeline.data['steps']], ['preflight', 'shared-design', 'shared-cast', 'shared-bake', 'shared-validate', 'ch01', 'assembly', 'acceptance', 'director'])
+                expected_steps = ['preflight', 'shared-design', 'shared-cast', 'shared-bake', 'shared-validate', 'ch01', 'assembly', 'acceptance', 'director']
+                if tier in ('documentary', 'shorts'):
+                    expected_steps += ['video-export', 'video-director']
+                self.assertEqual([s['id'] for s in pipeline.data['steps']], expected_steps)
                 self.assertEqual(pipeline.data['completedChapters'], [1])
-                self.assertEqual(len(calls), 5)
+                self.assertEqual(len(calls), 6 if tier in ('documentary', 'shorts') else 5)
                 self.assertEqual(pipeline.data['steps'][5]['validationAttempt'], 1)
+                self.assertEqual(pipeline.data['steps'][5]['shotDurationEvidence'], {
+                    'classification': 'informational-native-duration',
+                    'narrationDurationSeconds': 1,
+                    'plannedFilmDurationSeconds': 2,
+                    'differenceSeconds': 1,
+                })
                 self.assertTrue(all(s['status'] == 'succeeded' for s in pipeline.data['steps'][1:5]))
 
     def test_missing_native_browser_preserves_chapter_without_model_repair(self):

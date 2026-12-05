@@ -36,6 +36,8 @@ class CharacterConceptsTest(unittest.TestCase):
             self.assertEqual(payload['n'], 3)
             self.assertIn('kidPuppet', payload['prompt'])
             self.assertIn('round face', payload['prompt'])
+            self.assertIn('paper cut theatre', payload['prompt'])
+            self.assertNotIn('cut-paper illustration', payload['prompt'])
             self.assertTrue(all(concept_path(temp, image_id).read_bytes() == png for image_id in ids))
 
     def test_generated_image_urls_use_browser_headers_for_cdn_download(self):

@@ -14,7 +14,6 @@ from urllib.parse import quote
 
 PLACEHOLDERS = re.compile(r'\b(?:SERIES TITLE|EPISODE TITLE|CHAPTER TITLE|One line about the series\.|One sentence: what this is and who it is for\.|Describe the (?:cover )?still\.)', re.I)
 HOLD_SECONDS = .6
-DURATION_OVERRUN_TOLERANCE = 1.0
 
 
 def structured_runtime_failures(errors, chapter=None):
@@ -23,7 +22,6 @@ def structured_runtime_failures(errors, chapter=None):
         ('Missing narration clip:', 'audio.missing-clip'),
         ('Narration clip could not be decoded:', 'audio.decode'),
         ('Narration file/timing mismatch:', 'audio.duration-mismatch'),
-        ('Narration/timeline mismatch:', 'audio.timeline-overrun'),
         ('paperCam requires baked layer arrays:', 'scene.baked-layer-manifest'),
         ('Chapter did not boot the engine:', 'engine.chapter-boot'),
         ('Chapter language differs from request:', 'chapter.language'),
@@ -39,15 +37,10 @@ def structured_runtime_failures(errors, chapter=None):
         related = [location.group(1)] if location else []
         beat = location.group(2) if location else None
         duration = re.search(r'file ([\d.]+)s, timing ([\d.]+)s', message)
-        overrun = re.search(r'voice ([\d.]+)s, timeline ([\d.]+)s \(([+-]?[\d.]+)s beyond', message)
         expected, actual = None, message
         if duration:
             expected = {'audioDurationSeconds': float(duration.group(2))}
             actual = {'audioDurationSeconds': float(duration.group(1))}
-        elif overrun:
-            expected = {'overrunSecondsAtMost': DURATION_OVERRUN_TOLERANCE}
-            actual = {'voiceSeconds': float(overrun.group(1)), 'timelineSeconds': float(overrun.group(2)),
-                      'overrunSeconds': float(overrun.group(3))}
         identity = f'{rule_id}:{chapter or "book"}:{beat or ""}:{message}'
         failure = {'failureId': hashlib.sha256(identity.encode()).hexdigest()[:24], 'ruleId': rule_id,
                    'chapter': chapter, 'role': None, 'rigId': None, 'file': None, 'beat': beat,
@@ -57,13 +50,19 @@ def structured_runtime_failures(errors, chapter=None):
 
 
 def beat_duration_evidence(end, pre, voice_duration):
-    """Return Papermorph's timeline overrun beyond voice plus its normal end hold."""
+    """Report native beat timing without imposing a Studio duration gate.
+
+    Papermorph deliberately permits ``minDur`` and animation tails to extend a
+    beat beyond narration.  Keep this as diagnostic evidence; native lint/check
+    remains responsible for actual timing and playback errors.
+    """
     overrun = end - pre - voice_duration - HOLD_SECONDS
     return {
         'voice': round(pre + voice_duration, 3),
         'timeline': round(end, 3),
         'overrun': round(overrun, 3),
-        'passed': overrun <= DURATION_OVERRUN_TOLERANCE,
+        'classification': 'informational-native-duration',
+        'passed': True,
     }
 
 
@@ -200,12 +199,6 @@ async def check(book, report, tier, language, cast_bindings=None, chapter=None, 
                             duration['path'] = relative
                             duration['beat'] = beat['id']
                             evidence['timelines'].append(duration)
-                            if not duration['passed']:
-                                errors.append(
-                                    f"Narration/timeline mismatch: {relative}:{beat['id']} "
-                                    f"voice {duration['voice']:.2f}s, timeline {duration['timeline']:.2f}s "
-                                    f"({duration['overrun']:+.2f}s beyond Papermorph's normal hold)"
-                                )
                         evidence['beats'].append(relative + ':' + beat['id'])
                     if beats:
                         await page.evaluate('()=>{seek(0,false);P.t=Math.min(P.end,1.5);evalTo(P.t)}')

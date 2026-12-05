@@ -17,7 +17,13 @@ def _words(text):
     return [word for word in re.findall(r"[\w\u4e00-\u9fff']+", text or '') if word]
 
 
-def _normalize(payload, duration, method):
+def _comparison_words(text):
+    """Compare Chinese by character so aligners may segment it differently."""
+    return [part.casefold() for word in _words(text)
+            for part in (list(word) if re.search(r'[\u4e00-\u9fff]', word) else [word])]
+
+
+def _normalize(payload, duration, method, expected_text):
     raw = payload.get('words') or payload.get('cues') or []
     aligned = []
     for item in raw:
@@ -36,6 +42,10 @@ def _normalize(payload, duration, method):
     if not aligned:
         raise ValueError('对齐器未返回可用的逐词时间')
     aligned.sort(key=lambda item: item[0])
+    expected = _comparison_words(expected_text)
+    observed = _comparison_words(' '.join(item[1] for item in aligned))
+    if observed != expected:
+        raise ValueError('录音内容与当前旁白文本不一致，无法确认字幕对齐；请更正文本或重新录制')
     return {'dur': round(duration, 3), 'marks': {}, 'cues': aligned,
             'words': aligned, 'alignment': 'aligned', 'method': method}
 
@@ -56,7 +66,7 @@ def _align_whisper(audio_path, text, duration):
             raise ValueError('录音对齐器没有生成结果文件')
         payload = json.loads(report.read_text())
     words = [word for segment in payload.get('segments', []) for word in segment.get('words', [])]
-    return _normalize({'words': words}, duration, 'whisper')
+    return _normalize({'words': words}, duration, 'whisper', text)
 
 
 def _align_command(audio_path, text, duration):
@@ -76,7 +86,7 @@ def _align_command(audio_path, text, duration):
         payload = json.loads(result.stdout)
     except json.JSONDecodeError as exc:
         raise ValueError('录音文本对齐器必须在标准输出返回 JSON') from exc
-    return _normalize(payload, duration, 'external-command')
+    return _normalize(payload, duration, 'external-command', text)
 
 
 def align_audio(audio_path, text, duration):

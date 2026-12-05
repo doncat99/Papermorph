@@ -12,7 +12,7 @@ from unittest.mock import patch
 from projects import ProjectStore
 from workflow import (CAST_SCHEMA, Workflow, atomic_json, local_visual_package, materialize_character_references,
                       classify_agent_failure, output_book, preserve_character_choices, validate_cast,
-                      validate_selected_character_concepts)
+                      validate_plan, validate_selected_character_concepts)
 from workflow_contract import validate_visual_package
 from character_concepts import save_character_image
 
@@ -50,6 +50,13 @@ class WorkflowTest(unittest.TestCase):
         check(CAST_SCHEMA)
         self.assertNotIn('reason', CAST_SCHEMA['properties'])
 
+    def test_plan_accepts_one_hundred_chapters(self):
+        plan = {'summary': 'A long book', 'chapters': [
+            {'title': f'Chapter {i + 1}', 'narration': 'A line.', 'visual': 'A scene.'}
+            for i in range(100)
+        ]}
+        self.assertEqual(len(validate_plan(plan)['chapters']), 100)
+
     def approved_plan(self, chapters=1):
         self.intake()
         plan = {'summary': 'A complete story package', 'chapters': [
@@ -59,6 +66,67 @@ class WorkflowTest(unittest.TestCase):
         self.flow.update(self.pid, 'plan', {'plan': plan})
         self.flow.update(self.pid, 'approve-plan', {})
         return self.flow.read(self.pid)
+
+    def review_ready_state(self):
+        state = self.approved_plan()
+        job_id = 'review-proof-job'
+        job_dir = self.flow.folder(self.pid) / 'jobs' / job_id
+        book = job_dir / 'work' / 'site' / 'book'
+        book.mkdir(parents=True)
+        (book / 'index.html').write_text('<html>proof</html>')
+        fingerprint = self.flow.fingerprint(book)
+        evidence = job_dir / 'runtime-check.json'
+        atomic_json(evidence, {'version': 1, 'passed': True, 'errors': [], 'nativeReview': []})
+        state.update(job={'id': job_id, 'kind': 'produce', 'status': 'succeeded'},
+                     artifact={'jobId': job_id, 'slug': 'book', 'verification': {
+                         'version': 1, 'passed': True, 'fingerprint': fingerprint,
+                         'evidence': str(evidence)}}, artifactStale=False)
+        state['contract']['artifacts']['directorReview'].update(status='ready')
+        self.flow.write(self.pid, state)
+        return fingerprint
+
+    def test_review_actions_reject_client_forged_checks_and_findings(self):
+        self.approved_plan()
+        with self.assertRaisesRegex(ValueError, '验收|宿主验收证据'):
+            self.flow.update(self.pid, 'technical-review', {'checks': [{'passed': True}]})
+        with self.assertRaisesRegex(ValueError, '验收|宿主验收证据'):
+            self.flow.update(self.pid, 'director-review', {'findings': []})
+        self.assertEqual(self.flow.read(self.pid)['contract']['artifacts']['directorReview']['status'], 'missing')
+
+    def test_review_receipts_are_bound_to_current_artifact_fingerprint(self):
+        fingerprint = self.review_ready_state()
+        reviewed = self.flow.update(self.pid, 'technical-review', {'checks': [{'passed': True}]})
+        self.assertEqual(reviewed['contract']['artifacts']['technicalReview']['status'], 'passed')
+        self.assertEqual(reviewed['contract']['artifacts']['technicalReview']['fingerprint'], fingerprint)
+        with self.assertRaisesRegex(ValueError, '独立导演审查报告'):
+            self.flow.update(self.pid, 'director-review', {'findings': []})
+        state = self.flow.read(self.pid)
+        state['artifact']['directorReport'] = {'passed': True, 'findings': [], 'artifactFingerprint': 'wrong'}
+        self.flow.write(self.pid, state)
+        with self.assertRaisesRegex(ValueError, '独立导演审查报告'):
+            self.flow.update(self.pid, 'director-review', {'findings': []})
+
+    def test_delivery_cannot_reuse_approval_for_another_artifact(self):
+        self.review_ready_state()
+        state = self.flow.read(self.pid)
+        state['contract']['artifacts']['directorReview'].update(status='approved', fingerprint='old-artifact')
+        self.flow.write(self.pid, state)
+        with self.assertRaisesRegex(ValueError, '导演审查未通过'):
+            self.flow.update(self.pid, 'delivery', {'formats': {'static': 'ready'}})
+
+    def test_artifact_approval_requires_matching_passing_director_report(self):
+        fingerprint = self.review_ready_state()
+        state = self.flow.read(self.pid)
+        state['artifact']['directorReport'] = {'passed': True, 'findings': [], 'artifactFingerprint': 'wrong'}
+        self.flow.write(self.pid, state)
+        with self.assertRaisesRegex(ValueError, '导演审查发现'):
+            self.flow.update(self.pid, 'approve-artifact', {})
+        state = self.flow.read(self.pid)
+        state['artifact']['directorReport']['artifactFingerprint'] = fingerprint
+        self.flow.write(self.pid, state)
+        approved = self.flow.update(self.pid, 'approve-artifact', {})
+        self.assertTrue(approved['artifactApproved'])
+        self.assertEqual(approved['contract']['artifacts']['directorReview']['fingerprint'], fingerprint)
 
     def test_upstream_failure_has_clear_recovery_message(self):
         code, message = classify_agent_failure(
@@ -463,6 +531,54 @@ class WorkflowTest(unittest.TestCase):
         loaded = Workflow(self.store).read(self.pid)['contract']['artifacts']['visualPackage']['package']
         self.assertEqual(loaded['cameraRules'], package['cameraRules'])
         self.assertEqual(len(loaded['cameraRules']), 1)
+
+    def test_visual_generation_schema_is_strict_and_declares_puppet_type(self):
+        self.approved_plan(chapters=1)
+        job = self.run_visual_job()
+        schema = json.loads((self.flow.folder(self.pid) / 'jobs' / job['job']['id'] / 'schema.json').read_text())
+        character = schema['properties']['characters']['items']
+        self.assertEqual(set(character['required']), set(character['properties']))
+        self.assertEqual(character['properties']['puppetType']['enum'], ['figurePuppet', 'kidPuppet', 'beast', 'bitmap', 'lifted'])
+
+    def test_visual_edit_invalidates_every_downstream_approval(self):
+        self.approved_plan()
+        self.run_visual_job()
+        state = self.flow.read(self.pid)
+        for name in ('animatic', 'productionManifest', 'technicalReview', 'directorReview'):
+            state['contract']['artifacts'][name].update(status='approved', version=3, approvedAt=123)
+        state['contract']['artifacts']['revisionFindings'].update(status='approved', items=[{'status': 'closed'}], round=2)
+        state['contract']['artifacts']['delivery'].update(status='ready', formats={'mp4': 'file.mp4'}, fingerprint='old')
+        state.update(artifact={'jobId': 'a' * 32}, artifactApproved=True, artifactStale=False)
+        self.flow.write(self.pid, state)
+        package = state['contract']['artifacts']['visualPackage']['package']
+        edited = self.flow.update(self.pid, 'visual-edit', {'visualPackage': package})
+        artifacts = edited['contract']['artifacts']
+        for name in ('animatic', 'productionManifest', 'technicalReview', 'directorReview', 'delivery'):
+            self.assertEqual(artifacts[name]['status'], 'missing', name)
+            self.assertIsNone(artifacts[name]['approvedAt'], name)
+        self.assertEqual(artifacts['revisionFindings']['items'], [])
+        self.assertFalse(edited['artifactApproved'])
+        self.assertTrue(edited['artifactStale'])
+        self.assertEqual(edited['contract']['stage'], 'visual')
+
+    def test_scroll_tier_has_no_chapter_alignment_gate(self):
+        self.flow.update(self.pid, 'intake', {'intake': {
+            'source': 'A visual scroll story', 'tier': 'scroll', 'language': 'en', 'engine': 'edge',
+        }})
+        self.flow.update(self.pid, 'plan', {'plan': {
+            'summary': 'A reader-paced story',
+            'chapters': [{'title': 'Step one', 'narration': 'A short card transcript.', 'visual': 'A complete scene.'}],
+        }})
+        self.flow.update(self.pid, 'approve-plan', {})
+        self.flow.update(self.pid, 'visual', {'visualPackage': local_visual_package(self.flow.read(self.pid))})
+        self.flow.update(self.pid, 'approve-visual', {})
+        sound = self.flow.update(self.pid, 'sound-aligned', {})
+        self.assertEqual(sound['contract']['artifacts']['soundPackage']['status'], 'not-required')
+        approved = self.flow.update(self.pid, 'approve-animatic', {})
+        self.assertEqual(approved['contract']['artifacts']['animatic']['status'], 'approved')
+        with patch.object(self.flow, 'available', return_value={'available': True}), patch('workflow.subprocess.Popen'):
+            started = self.flow.start(self.pid, 'produce')
+        self.assertEqual(started['job']['kind'], 'produce')
 
     def test_legacy_camera_rules_remain_readable(self):
         package = local_visual_package({'plan': {'chapters': [{'title': 'One'}]}})
@@ -1012,13 +1128,14 @@ class WorkflowTest(unittest.TestCase):
         page.write_text('<h1>Story</h1>')
         with self.assertRaisesRegex(ValueError, '验收'):
             self.flow.update(self.pid, 'approve-artifact', {})
-        state['artifact']['verification'] = {'version': 1, 'passed': True, 'fingerprint': self.flow.fingerprint(book)}
+        fingerprint = self.flow.fingerprint(book)
+        state['artifact']['verification'] = {'version': 1, 'passed': True, 'fingerprint': fingerprint}
         state['artifact']['directorReport'] = {'passed': False, 'findings': [{'severity': 'blocking'}]}
         self.flow.write(self.pid, state)
         with self.assertRaisesRegex(ValueError, '导演审查'):
             self.flow.update(self.pid, 'approve-artifact', {})
         self.assertFalse(self.flow.read(self.pid)['artifactApproved'])
-        state['artifact']['directorReport'] = {'passed': True, 'findings': []}
+        state['artifact']['directorReport'] = {'passed': True, 'findings': [], 'artifactFingerprint': fingerprint}
         self.flow.write(self.pid, state)
         self.flow.update(self.pid, 'approve-artifact', {})
         page.write_text('<h1>Changed</h1>')
@@ -1317,6 +1434,65 @@ class WorkflowTest(unittest.TestCase):
                 self.assertEqual(tts.call_count, 2)
                 self.assertEqual(len(generated_beats), 2)
                 self.assertEqual({item['method'] for item in replacement['chapterAudioStatus']}, {'edge'})
+            finally:
+                connection.close()
+                httpd.shutdown()
+                httpd.server_close()
+                thread.join()
+
+    def test_workflow_audio_batch_keeps_partial_tts_cache_for_retry(self):
+        import server
+        self.approved_plan(chapters=2)
+        calls = []
+
+        def tts_command(command, **kwargs):
+            from types import SimpleNamespace
+            source = Path(command[-2])
+            output = Path(command[-1])
+            calls.append((source, output))
+            output.mkdir(parents=True, exist_ok=True)
+            cache_path = source.with_suffix('.timings.json')
+            cache = json.loads(cache_path.read_text()) if cache_path.exists() else {}
+            beats = json.loads(source.read_text())['beats']
+            if len(calls) == 1:
+                chapter_id = next(iter(beats))
+                (output / f'{chapter_id}.mp3').write_bytes(b'audio ch01')
+                cache[chapter_id] = {'dur': 1.0, 'words': [[0.1, 'The']], 'cues': [], 'marks': {}, 'key': 'cached'}
+                cache_path.write_text(json.dumps(cache))
+                return SimpleNamespace(returncode=1, stdout='', stderr='simulated later-beat failure')
+
+            for chapter_id in beats:
+                audio = output / f'{chapter_id}.mp3'
+                if not audio.exists():
+                    audio.write_bytes(f'audio {chapter_id}'.encode())
+                cache[chapter_id] = {'dur': 1.0, 'words': [[0.1, 'The']], 'cues': [], 'marks': {}, 'key': 'cached'}
+            cache_path.write_text(json.dumps(cache))
+            return SimpleNamespace(returncode=0, stdout='', stderr='')
+
+        with patch.object(server, 'FLOW', self.flow), patch.object(server, 'STORE', self.store), \
+             patch.object(server.subprocess, 'run', side_effect=tts_command):
+            httpd = server.ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            connection = http.client.HTTPConnection('127.0.0.1', httpd.server_port)
+            headers = {
+                'Content-Type': 'application/json',
+                'Origin': f'http://127.0.0.1:{httpd.server_port}',
+            }
+            try:
+                payload = json.dumps({'projectId': self.pid, 'engine': 'edge'})
+                connection.request('POST', '/api/workflow-audio-batch', payload, headers=headers)
+                failed = connection.getresponse()
+                self.assertEqual(failed.status, 400)
+                self.assertIn('simulated later-beat failure', failed.read().decode())
+
+                connection.request('POST', '/api/workflow-audio-batch', payload, headers=headers)
+                retried = connection.getresponse()
+                body = json.loads(retried.read())
+                self.assertEqual(retried.status, 200, body)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(calls[0], calls[1])
+                self.assertTrue(all(item['audio'] for item in body['chapterAudioStatus']))
             finally:
                 connection.close()
                 httpd.shutdown()

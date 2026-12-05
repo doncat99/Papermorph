@@ -1,9 +1,34 @@
 """Run upstream Papermorph tools unchanged; visual findings remain director evidence."""
 import subprocess
 import sys
+import re
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent.parent / '.claude/skills/papermorph/scripts'
+
+_EXPORTED_AUDIO = re.compile(
+    r"(?P<path>[^\r\n]+\.mp4):\s*(?P<integrated>-?\d+(?:\.\d+)?)\s+LUFS,\s*"
+    r"(?P<true_peak>-?\d+(?:\.\d+)?)\s+dBTP after the AAC encode"
+)
+
+
+def exported_audio_measurement(export_output):
+    """Read Papermorph export.py's final AAC loudness measurement as evidence.
+
+    The exporter is authoritative for the encoded MP4; the earlier "page mix"
+    measurement is pre-encode and must not be reported as the delivered value.
+    A missing match remains unknown instead of being treated as a pass.
+    """
+    matches = list(_EXPORTED_AUDIO.finditer(export_output or ''))
+    if not matches:
+        return None
+    match = matches[-1]
+    return {
+        'file': match.group('path').strip(),
+        'integratedLufs': float(match.group('integrated')),
+        'truePeakDbtp': float(match.group('true_peak')),
+        'source': 'papermorph-export-aac-measurement',
+    }
 
 
 def run_review(base, chapters, output):

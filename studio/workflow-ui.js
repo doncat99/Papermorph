@@ -782,6 +782,29 @@ function renderAnimaticStage(running) {
   if(animaticEngineProject!==project?.id){animaticEngineProject=project?.id;animaticEngineChoice='';animaticReplaceAll=false;}
   const sound=artifactStatus('soundPackage'), animatic=artifactStatus('animatic');
   const state=$('animatic-state'), blockers=$('animatic-blockers'), content=$('animatic-content'), batch=$('animatic-batch'); content.replaceChildren(); batch.replaceChildren(); blockers.hidden=true;
+  const readerPaced=['scroll','explore'].includes(workflow.intake?.tier);
+  const preview=$('animatic-preview'), approve=$('animatic-approve');
+  preview.hidden=readerPaced;
+  approve.textContent=readerPaced
+    ? (workflow.intake?.language==='zh'?'确认阅读稿，进入完整制作':'Approve reader draft · enter production')
+    : t('animatic.approve');
+  if(readerPaced) {
+    state.textContent=animatic.status==='approved'
+      ? (workflow.intake?.language==='zh'?'阅读稿已确认':'Reader draft approved')
+      : (workflow.intake?.language==='zh'?'这是读者控制节奏的作品；检查卡片内容后即可进入制作':'Reader-paced work: review the cards, then continue to production');
+    state.className='stage-state '+(animatic.status==='approved'?'ready':'');
+    const chapters=workflow.plan?.chapters||[];
+    if(!chapters.length){const empty=document.createElement('div');empty.className='flow-empty';empty.textContent=t('animatic.noScenes');content.append(empty);}
+    chapters.forEach((chapter,index)=>{
+      const card=document.createElement('article');card.className='animatic-row reader-card';
+      const number=document.createElement('span');number.className='animatic-number';number.textContent=String(index+1).padStart(2,'0');
+      const copy=document.createElement('div');const title=document.createElement('h3');title.textContent=chapter.title;
+      const visual=document.createElement('p');visual.textContent=chapter.visual;copy.append(title,visual);card.append(number,copy);content.append(card);
+    });
+    approve.disabled=running||busy||!chapters.length;
+    return;
+  }
+  preview.hidden=false;
   if(running && workflow.job?.kind==='animatic'){state.textContent=t('animatic.running');state.className='stage-state loading';}
   else if(running){state.textContent=t('animatic.otherJob');state.className='stage-state';}
   else if(animatic.status==='approved'){state.textContent=t('animatic.approved');state.className='stage-state ready';}
@@ -843,9 +866,19 @@ function renderDeliveryStage(running) {
   else if(delivery.status==='ready'){state.textContent=t('delivery.ready');state.className='stage-state ready';}
   else if(review.status==='approved'){state.textContent=t('delivery.readyToExport');state.className='stage-state ready';}
   else {state.textContent=t('delivery.blocked');state.className='stage-state';}
+  const tier=workflow.intake?.tier;
   const formats=[['static',t('delivery.static')],['mp4','MP4'],['srt','SRT'],['scorm','SCORM 2004'],['item-bank',t('delivery.items')]];
+  const allowed=tier==='lesson'?new Set(['static','mp4','srt','scorm','item-bank']):['scroll','explore'].includes(tier)?new Set(['static']):new Set(['static','mp4','srt']);
+  for(const input of document.querySelectorAll('input[name="delivery-format"]')) {
+    const label=input.closest('label');
+    const available=allowed.has(input.value);
+    if(label)label.hidden=!available;
+    input.disabled=!available;
+    if(!available)input.checked=false;
+  }
+  const visibleFormats=formats.filter(([key])=>allowed.has(key));
   const selected=delivery.formats||{};
-  formats.forEach(([key,label])=>{const status=selected[key]||'not-generated';content.append(stageCard(label,status==='ready'?t('delivery.formatReady'):review.status==='approved'?t('delivery.formatAvailable'):t('delivery.formatBlocked')));});
+  visibleFormats.forEach(([key,label])=>{const status=selected[key]||'not-generated';content.append(stageCard(label,status==='ready'?t('delivery.formatReady'):review.status==='approved'?t('delivery.formatAvailable'):t('delivery.formatBlocked')));});
   if(review.status!=='approved'){const note=document.createElement('p');note.className='help';note.textContent=t('delivery.directorRequired');content.append(note);}
   $('delivery-export-action').disabled=running||busy||review.status!=='approved';
 }

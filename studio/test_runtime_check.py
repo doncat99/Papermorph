@@ -6,23 +6,27 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from runtime_check import structured_runtime_failures
+from runtime_check import beat_duration_evidence, structured_runtime_failures
 
 
 class RuntimeContractTest(unittest.TestCase):
     def test_runtime_errors_have_stable_structured_rule_evidence(self):
         failures = structured_runtime_failures([
             'Narration file/timing mismatch: ch03/index.html:arrival file 8.736s, timing 25.400s',
-            'Narration/timeline mismatch: ch03/index.html:arrival voice 8.74s, timeline 25.40s (+16.06s beyond Papermorph normal hold)',
             'paperCam requires baked layer arrays: ch03/index.html',
         ], 'ch03')
         self.assertEqual([item['ruleId'] for item in failures], [
-            'audio.duration-mismatch', 'audio.timeline-overrun', 'scene.baked-layer-manifest'])
+            'audio.duration-mismatch', 'scene.baked-layer-manifest'])
         self.assertEqual(failures[0]['beat'], 'arrival')
         self.assertEqual(failures[0]['expected']['audioDurationSeconds'], 25.4)
         self.assertEqual(failures[0]['actual']['audioDurationSeconds'], 8.736)
-        self.assertEqual(failures[1]['expected']['overrunSecondsAtMost'], 1.0)
-        self.assertEqual(failures[2]['relatedFiles'], ['ch03/index.html'])
+        self.assertEqual(failures[1]['relatedFiles'], ['ch03/index.html'])
+
+    def test_native_duration_is_diagnostic_not_a_failure(self):
+        evidence = beat_duration_evidence(25.4, 0, 8.736)
+        self.assertTrue(evidence['passed'])
+        self.assertEqual(evidence['classification'], 'informational-native-duration')
+        self.assertAlmostEqual(evidence['overrun'], 16.064, places=3)
 
     @unittest.skipUnless(shutil.which('uv') and shutil.which('ffmpeg'), 'uv and ffmpeg are required for browser acceptance')
     def test_baked_layers_and_template_text(self):
@@ -50,9 +54,10 @@ function seek(){{paperCam();P.audio=new Audio('audio/en/scene1.mp3');P.audio.loa
                             '-codec:a', 'libmp3lame', '-q:a', '9', str(audio / 'scene1.mp3')], check=True)
             page.write_text(html("[{name:'back',k:0,box:[0,0,500,300]}]", duration=13.74, end=26))
             long_timeline = subprocess.run(command, capture_output=True, text=True, timeout=60)
-            self.assertNotEqual(long_timeline.returncode, 0)
-            timeline_errors = json.loads(report.read_text())['errors']
-            self.assertTrue(any('Narration/timeline mismatch' in e and '+11.66s' in e for e in timeline_errors))
+            self.assertEqual(long_timeline.returncode, 0, long_timeline.stdout + long_timeline.stderr)
+            long_report = json.loads(report.read_text())
+            self.assertFalse(any('Narration/timeline mismatch' in e for e in long_report['errors']))
+            self.assertEqual(long_report['timelines'][0]['classification'], 'informational-native-duration')
             subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'anullsrc=r=24000:cl=mono', '-t', '1',
                             '-codec:a', 'libmp3lame', '-q:a', '9', str(audio / 'scene1.mp3')], check=True)
             page.write_text(html("[{name:'back',k:0,box:[0,0,500,300]}]", duration=1.5, end=1.5))
