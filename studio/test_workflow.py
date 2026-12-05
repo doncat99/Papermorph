@@ -68,6 +68,12 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn('故事内容和人物清单没有被修改', message)
         self.assertNotIn('Agent 执行失败', message)
 
+    def test_untrusted_directory_failure_is_actionable(self):
+        code, message = classify_agent_failure(
+            'Not inside a trusted directory and --skip-git-repo-check was not specified.', 1)
+        self.assertEqual(code, 'untrusted_directory')
+        self.assertIn('续跑命令缺少仓库检查参数', message)
+
     def test_production_agent_persists_session_and_retry_uses_resume_command(self):
         session_id = '12345678-1234-1234-1234-123456789abc'
         job_id = 'session-start'
@@ -109,8 +115,8 @@ class WorkflowTest(unittest.TestCase):
         with patch('workflow.subprocess.Popen', side_effect=popen):
             self.flow.production_agent(self.pid, retry_state, retry, 'continue this scoped step', 5)
         resumed_command, resumed_options = commands[1]
-        self.assertEqual(resumed_command[1:5], ['exec', 'resume', '--json', session_id])
-        self.assertEqual(resumed_command[5:7], ['-o', str(retry / 'result.txt')])
+        self.assertEqual(resumed_command[1:6], ['exec', 'resume', '--json', '--skip-git-repo-check', session_id])
+        self.assertEqual(resumed_command[6:8], ['-o', str(retry / 'result.txt')])
         self.assertEqual(resumed_options['cwd'], saved['sessionCwd'])
         self.assertEqual((retry / 'work/partial-output.txt').read_text(), 'retained model work')
 
@@ -144,8 +150,8 @@ class WorkflowTest(unittest.TestCase):
         with patch('workflow.subprocess.Popen', side_effect=popen):
             self.flow.production_agent(self.pid, state, folder, 'full initial context and scoped work', 5)
 
-        self.assertEqual(commands[1][1:5], ['exec', 'resume', '--json', session_id])
-        self.assertEqual(commands[1][5:7], ['-o', str(folder / 'result.txt')])
+        self.assertEqual(commands[1][1:6], ['exec', 'resume', '--json', '--skip-git-repo-check', session_id])
+        self.assertEqual(commands[1][6:8], ['-o', str(folder / 'result.txt')])
         self.assertIn('Continue the same production step', commands[1][-1])
         self.assertNotIn('full initial context', commands[1][-1])
         self.assertEqual(output.read_text(), 'keep this work')

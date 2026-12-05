@@ -142,6 +142,9 @@ def output_book(work):
 
 def classify_agent_failure(log_text, return_code):
     """Return a stable failure code and useful user-facing details."""
+    if 'Not inside a trusted directory' in log_text:
+        return 'untrusted_directory', ('Codex 拒绝在当前工作目录启动：续跑命令缺少仓库检查参数。'
+                '项目文件未被修改；请更新 Studio 后重试。')
     if '"type":"upstream_error"' in log_text or '"type": "upstream_error"' in log_text:
         return 'upstream_error', ('角色造型暂时没有准备好：模型服务这次没有完成请求。'
                 'Papermorph 已自动重试一次，但仍未成功；稍后可以再试。故事内容和人物清单没有被修改。')
@@ -1081,7 +1084,7 @@ class Workflow:
                 safe_session_dir = False
             if not safe_session_dir:
                 raise ValueError('Codex 会话原工作目录已不存在或不安全，不能续跑；为避免隐式重复消耗 token，本次不会退回全新会话。')
-            command = [CODEX, 'exec', 'resume', '--json', session_id,
+            command = [CODEX, 'exec', 'resume', '--json', '--skip-git-repo-check', session_id,
                        '-o', str(folder / 'result.txt')]
             process_cwd = str(session_cwd)
         else:
@@ -1180,7 +1183,7 @@ class Workflow:
                     return
                 if attempt == 0 and re.search(r'"type"\s*:\s*"upstream_error"', text):
                     if session_id and not process_cwd:
-                        command = [CODEX, 'exec', 'resume', '--json', session_id,
+                        command = [CODEX, 'exec', 'resume', '--json', '--skip-git-repo-check', session_id,
                                    '-o', str(folder / 'result.txt')]
                         session_cwd = session_cwd or str((folder / 'work').resolve())
                         process_cwd = session_cwd
