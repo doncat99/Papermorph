@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from production import Production, checkpoint_files, protected
+from production import Production, checkpoint_files, codex_session_id, protected
 
 
 class ProductionTest(unittest.TestCase):
@@ -30,6 +30,28 @@ class ProductionTest(unittest.TestCase):
         page = dest / 'work/site/book/ch01/index.html'
         page.parent.mkdir(parents=True)
         page.write_text('accepted')
+
+    def test_codex_session_id_ignores_json_scalar_lines_in_mixed_log(self):
+        log = self.root / 'agent.log'
+        session_id = '12345678-1234-1234-1234-123456789abc'
+        log.write_text('\n'.join([
+            'Reading additional input from stdin...',
+            json.dumps('00fbe19f300e49fa9706cee54442f1ae'),
+            json.dumps({'type': 'thread.started', 'thread_id': session_id}),
+        ]))
+
+        self.assertEqual(codex_session_id(log), session_id)
+
+    def test_codex_session_id_recovers_legacy_cli_header_after_scalar_lines(self):
+        log = self.root / 'legacy-agent.log'
+        session_id = '01a243da-58d2-7e70-b3ae-46d4dcce5f52'
+        log.write_text('\n'.join([
+            json.dumps('00fbe19f300e49fa9706cee54442f1ae'),
+            'OpenAI Codex v0.171.0-alpha.13',
+            f'session id: {session_id}',
+        ]))
+
+        self.assertEqual(codex_session_id(log), session_id)
 
     def test_failure_never_promotes_candidate_and_success_receipt_survives_new_instance(self):
         def broken(dest):

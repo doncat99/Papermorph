@@ -3,6 +3,7 @@ import copy
 import hashlib
 import json
 import math
+import re
 import shutil
 import subprocess
 import sys
@@ -20,13 +21,21 @@ def digest(value):
 def codex_session_id(log_path):
     try:
         for line in log_path.read_text(encoding='utf-8', errors='replace').splitlines():
+            # Older Codex CLI versions write a human-readable startup header;
+            # newer versions emit JSON events. Accept both formats so retry can
+            # resume the original session instead of silently starting over.
+            match = re.search(r'\bsession id:\s*([0-9a-fA-F-]{36})\b', line)
+            if match:
+                return match.group(1)
             try:
                 event = json.loads(line)
             except ValueError:
                 continue
+            if not isinstance(event, dict):
+                continue
             if event.get('type') == 'thread.started':
                 value = event.get('thread_id') or event.get('session_id')
-                if isinstance(value, str) and len(value) == 36:
+                if isinstance(value, str) and re.fullmatch(r'[0-9a-fA-F-]{36}', value):
                     return value
     except OSError:
         pass

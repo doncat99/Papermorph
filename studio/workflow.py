@@ -19,6 +19,7 @@ from pathlib import Path
 from workflow_contract import migrate, set_artifact, set_stage, validate_visual_package
 from character_concepts import concept_path, generate_character_concepts
 from cast_assets import validate as validate_cast_assets
+from production import codex_session_id
 
 ROOT = Path(__file__).resolve().parent.parent
 SKILL = ROOT / '.claude/skills/papermorph'
@@ -1103,19 +1104,7 @@ class Workflow:
             atomic_json(pipeline_path, current)
 
         def session_from_log(path):
-            try:
-                for line in path.read_text(encoding='utf-8', errors='replace').splitlines():
-                    try:
-                        event = json.loads(line)
-                    except ValueError:
-                        continue
-                    if event.get('type') == 'thread.started':
-                        value = event.get('thread_id') or event.get('session_id')
-                        if isinstance(value, str):
-                            return value
-            except OSError:
-                pass
-            return None
+            return codex_session_id(path)
 
         try:
             for attempt in range(2):
