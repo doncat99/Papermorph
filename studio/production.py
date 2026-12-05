@@ -153,7 +153,7 @@ def _name_matches(item, text):
     return bool(name and name.casefold() in text.casefold())
 
 
-def chapter_request(brief, number):
+def chapter_request(brief, number, shared_kit=None):
     """Project the host-owned book contract into one chapter's planning input."""
     chapter = brief['plan']['chapters'][number - 1]
     visual = brief.get('visualPackage') or {}
@@ -170,8 +170,29 @@ def chapter_request(brief, number):
     text = ' '.join(str(chapter.get(key, '')) for key in ('title', 'narration', 'visual'))
     sets = visual.get('sets', [])
     props = visual.get('props', [])
-    related_sets = [item for item in sets if _name_matches(item, text)] or sets
-    related_props = [item for item in props if _name_matches(item, text)] or props
+    # The approved visual package may describe props as a continuity category
+    # (for example, "Story props"). The baked shared kit is the concrete asset
+    # inventory used by shot plans, so project its exact IDs into the contract.
+    # Set names are cheap to include as a complete approved catalog and chapter
+    # actions can require a second set even when its title is not in the script.
+    if shared_kit:
+        related_sets = sets
+        section = shared_kit.split('## Props and continuity IDs', 1)
+        section = section[1].split('\n## ', 1)[0] if len(section) == 2 else ''
+        related_props = []
+        for line in section.splitlines():
+            # shared-kit permits several IDs in one continuity rule, e.g.
+            # `cottage-door`, `cottage-window`: ... . Project every ID so the
+            # shot planner can only select assets that the approved kit owns.
+            ids = re.findall(r'`([^`]+)`', line)
+            description = re.sub(r'^\s*-\s*', '', line).strip()
+            description = re.sub(r'`[^`]+`', '', description).lstrip(' ,:').strip()
+            related_props.extend({'name': item, 'description': description} for item in ids)
+        if not related_props:
+            related_props = props
+    else:
+        related_sets = [item for item in sets if _name_matches(item, text)] or sets
+        related_props = [item for item in props if _name_matches(item, text)] or props
     audio = {key: value for key, value in brief['narrationAssets'][number - 1].items() if key != 'text'}
     return {
         'title': brief.get('title'), 'task': brief.get('task'), 'tier': brief.get('tier'),
@@ -625,8 +646,12 @@ class Production:
                 raise ValueError('宿主场景烘焙失败: ' + result.stderr[-1000:])
 
     def chapter(self, number, dest):
+        from workflow import output_book
         chapter_id = f'ch{number:02d}'
-        request = chapter_request(self.brief, number)
+        book = output_book(dest / 'work')
+        kit_path = dest / 'work' / 'books' / book.name / 'shared-kit.md'
+        shared_kit = kit_path.read_text(encoding='utf-8') if kit_path.is_file() else None
+        request = chapter_request(self.brief, number, shared_kit=shared_kit)
         plan_dir = dest / 'work' / 'shot-plans'
         plan_dir.mkdir(exist_ok=True)
         shot_file = plan_dir / (chapter_id + '.json')
@@ -668,7 +693,8 @@ class Production:
             'style': package.get('style', ''), 'sound': package.get('sound', ''),
             'characters': projected_characters,
             'sets': [item for item in package.get('sets', []) if item.get('name') in set_names],
-            'props': [item for item in package.get('props', []) if item.get('name') in prop_names],
+            'props': [dict(item, continuity=next((p.get('rule') for p in package.get('props', []) if p.get('rule')), ''))
+                      for item in request['propOptions'] if item.get('name') in prop_names],
             'cameraRules': copy.deepcopy(package.get('cameraRules', [])),
         }
         authoring_request['shotPlan'] = shots

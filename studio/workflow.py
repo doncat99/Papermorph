@@ -1208,6 +1208,11 @@ class Workflow:
             request = json.loads(request_path.read_text(encoding='utf-8'))
         except (OSError, ValueError):
             request = {'prompt': prompt}
+        if process_cwd and request_path.is_file():
+            # A resumed Codex process runs in its original working directory.
+            # Refresh that directory's contract before launching it so the
+            # model, usage receipt and host validators all use the same request.
+            atomic_json(Path(process_cwd) / 'request.json', request)
         contract_hash = hashlib.sha256(json.dumps(request, sort_keys=True, ensure_ascii=False,
                                                    separators=(',', ':')).encode()).hexdigest()
         context_sources = request_context_summary(request)
@@ -1252,7 +1257,12 @@ class Workflow:
                         current = self.read(pid)['job']
                         if current['id'] != job['id'] or current['status'] != 'running':
                             raise ValueError('任务已停止')
-                        if attempt and session_id:
+                        if process_cwd and attempt == 0:
+                            retry_prompt = ('Resume this production step using the authoritative current contract in request.json. '
+                                            'Re-read that file now; it replaces any older request or instructions in this session. '
+                                            'Inspect only failed or incomplete outputs, preserve completed work, and finish the current step. '
+                                            'Do not repeat completed analysis or recreate completed files.')
+                        elif attempt and session_id:
                             retry_prompt = ('Continue the same production step in this Codex session. Inspect only the failed or incomplete outputs, preserve completed work, and finish the current step. Do not repeat the original analysis or recreate completed files.')
                         elif attempt:
                             retry_prompt = (prompt + '\n\nThis is a retry of the same failed step. Inspect the existing working files first, preserve valid completed work, and continue from the point of failure instead of recreating it. Verify existing outputs against the request.')

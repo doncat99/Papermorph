@@ -116,6 +116,8 @@ class WorkflowTest(unittest.TestCase):
         self.flow.write(self.pid, retry_state)
         retry = self.flow.folder(self.pid) / 'jobs' / retry_id / 'steps' / 'shared-design'
         (retry / 'work').mkdir(parents=True)
+        atomic_json(retry / 'work/request.json', {'chapterNumber': 3, 'castOptions': [{'id': 'wolf'}],
+                    'setOptions': [{'name': 'cottage'}], 'propOptions': [{'name': 'door'}]})
         atomic_json(retry.parent.parent / 'pipeline.json', {'steps': [{'id': 'shared-design', 'status': 'running',
             'sessionId': session_id, 'sessionCwd': saved['sessionCwd'], 'resumeMode': 'session'}]})
         (folder / 'work' / 'partial-output.txt').write_text('retained model work')
@@ -125,6 +127,10 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(resumed_command[1:6], ['exec', 'resume', '--json', '--skip-git-repo-check', session_id])
         self.assertEqual(resumed_command[6:8], ['-o', str(retry / 'result.txt')])
         self.assertEqual(resumed_options['cwd'], saved['sessionCwd'])
+        refreshed_request = json.loads((Path(saved['sessionCwd']) / 'request.json').read_text())
+        self.assertEqual(refreshed_request['chapterNumber'], 3)
+        self.assertEqual(refreshed_request['propOptions'][0]['name'], 'door')
+        self.assertIn('authoritative current contract', resumed_command[-1])
         self.assertEqual((retry / 'work/partial-output.txt').read_text(), 'retained model work')
 
     def test_production_agent_upstream_retry_resumes_compactly_without_deleting_worktree(self):

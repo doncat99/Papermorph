@@ -59,6 +59,30 @@ class ProductionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '视觉包之外'):
             validate_shot_plan(shots, request)
 
+    def test_chapter_request_uses_concrete_shared_kit_inventory(self):
+        brief = {
+            'plan': {'characters': [{'name': 'Red', 'role': 'hero', 'visualCues': 'red hood'}],
+                     'chapters': [{'title': 'Wolf arrives', 'narration': 'The wolf enters the cottage.',
+                                   'visual': 'He settles under a blanket.'}]},
+            'narrationAssets': [{'text': 'The wolf enters.', 'audio': 'ch03.mp3', 'timing': 'ch03.json'}],
+            'visualPackage': {'characters': [], 'sets': [{'name': 'Wolf arrives'}, {'name': 'Bedroom'}],
+                              'props': [{'name': 'Story props', 'rule': 'Preserve continuity.'}]},
+        }
+        kit = ('## Sets and layer contract\n| Exact set name | Function | Chapter purpose |\n'
+               '|---|---|---|\n| Wolf arrives | exterior | cottage and door |\n'
+               '| Bedroom | interior | bed and blanket |\n\n'
+               '## Props and continuity IDs\n- `cottage-door`: Fixed location.\n'
+               '- `bed-blanket`: Covers the wolf.\n'
+               '- `cottage-window`, `wardrobe-door`: Fixed cottage landmarks.\n')
+        request = chapter_request(brief, 1, shared_kit=kit)
+        self.assertEqual([item['name'] for item in request['setOptions']], ['Wolf arrives', 'Bedroom'])
+        self.assertEqual([item['name'] for item in request['propOptions']],
+                         ['cottage-door', 'bed-blanket', 'cottage-window', 'wardrobe-door'])
+        shots = [{'scene': 'bedroom', 'shot': 'wolf settles', 'framing': 'wide', 'motion': 'lie down',
+                  'transition': 'cut', 'motivation': 'show disguise', 'castIds': ['cast-01'],
+                  'setNames': ['Bedroom'], 'propNames': ['bed-blanket'], 'start': 0, 'end': 1}]
+        self.assertEqual(validate_shot_plan(shots, request), 1)
+
     def test_step_receipt_records_usage_delta_duration_and_failure_attribution(self):
         def broken(dest):
             invocation = {'usage': {'input_tokens': 10, 'cached_input_tokens': 8, 'output_tokens': 2,
