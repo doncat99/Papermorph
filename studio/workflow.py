@@ -1091,7 +1091,7 @@ class Workflow:
             raise ValueError('成品目录无效')
         return self.folder(pid) / 'jobs' / state['artifact']['jobId'] / 'work' / 'site' / slug
 
-    def check_artifact(self, pid, state, folder, chapter=None, progress=None, focus_failure=None):
+    def check_artifact(self, pid, state, folder, chapter=None, progress=None):
         work = folder / 'work'
         job = state['job']
         book = output_book(work)
@@ -1133,27 +1133,16 @@ class Workflow:
         before = self.fingerprint(book)
         report = folder / 'runtime-check.json'
         report.unlink(missing_ok=True)
-        command = ['uv', 'run', '--with', 'playwright==1.58.0', 'python', str(ROOT / 'studio/runtime_check.py'), '--book', str(book), '--report', str(report), '--tier', state['intake']['tier'], '--language', state['intake']['language']]
+        command = ['uv', 'run', '--with', 'playwright==1.58.0', '--with', 'pillow', '--with', 'numpy', 'python', str(ROOT / 'studio/runtime_check.py'), '--book', str(book), '--report', str(report), '--tier', state['intake']['tier'], '--language', state['intake']['language'], '--native-review']
         if cast_bindings:
             command += ['--cast-bindings', str(cast_evidence)]
         if chapter:
             command += ['--chapter', chapter]
-        focus_path = None
-        if focus_failure:
-            focus_path = folder / 'focus-failure.json'
-            atomic_json(focus_path, focus_failure)
-            command += ['--focus-failure', str(focus_path)]
-        effective = job.get('sourceKind') if job['kind'] == 'verify' else job['kind']
-        if not chapter and (effective == 'produce' or (effective == 'revise' and (state.get('artifact') or {}).get('scope') != 'complete')):
-            command += ['--partial-cast']
         try:
-            try:
-                browser = subprocess.run(command, capture_output=True, text=True, timeout=300)
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                raise ValueError('宿主浏览器验收不可用: ' + str(exc)) from exc
-        finally:
-            if focus_path:
-                focus_path.unlink(missing_ok=True)
+            # Native tools each own their timeout; playback evidence scales with chapter duration.
+            browser = subprocess.run(command, capture_output=True, text=True)
+        except OSError as exc:
+            raise ValueError('宿主浏览器验收不可用: ' + str(exc)) from exc
         if not report.is_file():
             raise ValueError('宿主浏览器未写入验收证据: ' + browser.stderr[-500:])
         evidence = json.loads(report.read_text())

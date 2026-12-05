@@ -34,8 +34,6 @@ def structured_runtime_failures(errors, chapter=None):
     )
     failures = []
     for message in errors:
-        if message.startswith('Selected cast must visibly use articulated artwork:'):
-            continue  # The cast checker emits richer role, part, transform and sample evidence.
         rule_id = next((rule for prefix, rule in rules if message.startswith(prefix)), 'runtime.chapter-check')
         location = re.search(r'((?:ch\d+/)?index\.html)(?::([^:\s]+))?', message)
         related = [location.group(1)] if location else []
@@ -77,7 +75,7 @@ class StaticBook(SimpleHTTPRequestHandler):
         self.send_error(404)
 
 
-async def check(book, report, tier, language, cast_bindings=None, chapter=None, partial_cast=False, focus_failure=None):
+async def check(book, report, tier, language, cast_bindings=None, chapter=None, native_review=False):
     from playwright.async_api import async_playwright
     evidence = {'version': 1, 'passed': False, 'errors': [], 'failures': [], 'pages': [], 'beats': [], 'timelines': []}
     report.parent.mkdir(parents=True, exist_ok=True)
@@ -88,14 +86,7 @@ async def check(book, report, tier, language, cast_bindings=None, chapter=None, 
     errors = evidence['errors']
     cast_bindings = cast_bindings or {}
     cast_samples = {rig: {} for rig in cast_bindings}
-    focus_rig = focus_failure.get('rigId') if isinstance(focus_failure, dict) else None
-    focus_part = focus_failure.get('file') if isinstance(focus_failure, dict) else None
-    focus_beat = focus_failure.get('beat') if isinstance(focus_failure, dict) else None
-    focus_fractions = set(focus_failure.get('sampleFractions', [])) if isinstance(focus_failure, dict) else set()
-    if focus_failure and not focus_fractions:
-        focus_fractions = {0, .37, .61, .83, .98}
-    if focus_failure and focus_failure.get('ruleId') != 'cast.articulated-part-motion':
-        raise ValueError('Unsupported targeted acceptance rule: ' + str(focus_failure.get('ruleId')))
+    native_chapters = []
     try:
         async with async_playwright() as pw:
             browser = await pw.chromium.launch(args=['--autoplay-policy=no-user-gesture-required'])
@@ -159,6 +150,8 @@ async def check(book, report, tier, language, cast_bindings=None, chapter=None, 
                     manifest = await page.evaluate('typeof paperCam === "function" ? (typeof SETS === "undefined" ? false : Object.values(SETS).every(s=>Array.isArray(s)&&s.length&&s.every(l=>typeof l.name==="string"&&Number.isFinite(l.k)&&Array.isArray(l.box)&&l.box.length===4&&l.box.every(Number.isFinite)))) : true')
                     if not manifest:
                         errors.append('paperCam requires baked layer arrays: ' + relative)
+                    native_chapters.append((path.parent.name, [b['id'] for b in beats],
+                                            sum((b.get('timing') or {}).get('dur', 0) + b['pre'] for b in beats)))
                     for i, beat in enumerate(beats):
                         timing = beat.get('timing') or {}
                         if not timing.get('silent') and (not timing.get('cues') or timing.get('dur', 0) <= 0):
@@ -176,7 +169,7 @@ async def check(book, report, tier, language, cast_bindings=None, chapter=None, 
                                 if await stage_frame.count() and await stage_frame.is_visible():
                                     frame_name = f'{path.parent.name}-beat-{i + 1:03d}-{int(fraction * 100):02d}.png'
                                     await stage_frame.screenshot(path=str(report.parent / frame_name))
-                            if cast_bindings and (not focus_failure or (beat['id'] == focus_beat and fraction in focus_fractions)):
+                            if cast_bindings:
                                 samples = await page.evaluate('''() => [...document.querySelectorAll('#stage image')].flatMap(el => {
                                   const box = el.getBoundingClientRect();
                                   if(box.width < 8 || box.height < 8 || box.right < 0 || box.bottom < 0 || box.left > innerWidth || box.top > innerHeight) return [];
@@ -252,51 +245,25 @@ async def check(book, report, tier, language, cast_bindings=None, chapter=None, 
                 await page.screenshot(path=str(report.parent / (relative.replace('/', '-') + '-mobile.png')))
             await context.close()
             await browser.close()
-        evidence['cast'] = {}
-        if focus_failure:
-            if not focus_rig or focus_rig not in cast_bindings:
-                errors.append('Targeted acceptance evidence references an unknown character rig: ' + str(focus_rig))
-            elif not cast_samples.get(focus_rig):
-                errors.append('Targeted acceptance could not observe the requested character part at the requested beat and time')
-        for rig, binding in cast_bindings.items():
-            if focus_rig and rig != focus_rig:
-                continue
-            samples = cast_samples[rig]
-            part_files = [focus_part] if focus_part else binding['files']
-            visible = all(filename in samples for filename in part_files)
-            part_evidence = {}
-            moving_parts = []
-            for filename in part_files:
-                observations = samples.get(filename, [])
-                transforms = sorted({item['transform'] for item in observations})
-                part_evidence[filename] = {'samples': observations, 'distinctTransforms': transforms}
-                if not filename.endswith('-body.png') and len(transforms) >= 2:
-                    moving_parts.append(filename)
-            animated = (focus_part in moving_parts) if focus_failure and focus_rig == rig else bool(moving_parts)
-            evidence['cast'][rig] = {'visibleParts': list(samples), 'parts': part_evidence,
-                                     'articulated': animated, 'concept': binding['concept']}
-            if (not (chapter or partial_cast) or samples) and (not visible or not animated):
-                errors.append('Selected cast must visibly use articulated artwork: ' + binding['name'] + ' (' + rig + ')')
-                failed_parts = [filename for filename in part_files if filename not in moving_parts and not filename.endswith('-body.png')]
-                for filename in (failed_parts or part_files):
-                    observations = samples.get(filename, [])
-                    evidence['failures'].append({
-                        'failureId': f'cast-motion:{chapter or "book"}:{focus_beat or (observations[0]["beat"] if observations else "unknown")}:{rig}:{filename}',
-                        'ruleId': 'cast.articulated-part-motion',
-                        'chapter': chapter,
-                        'role': binding['name'],
-                        'rigId': rig,
-                        'file': filename,
-                        'beat': focus_beat or (observations[0]['beat'] if observations else None),
-                        'sampleFractions': sorted({item['fraction'] for item in observations}) or sorted(focus_fractions),
-                        'expected': {'distinctTransforms': 'at least 2 for a non-body articulated part'},
-                        'actual': {'distinctTransforms': len({item['transform'] for item in observations}),
-                                   'samples': observations},
-                        'relatedFiles': [chapter_id_path for chapter_id_path in [f'{chapter or ""}/index.html'] if chapter_id_path != '/'],
-                    })
-        if partial_cast and cast_bindings and not any(cast_samples.values()):
-            errors.append('Pilot does not visibly use selected character artwork')
+        # Sampled visibility is evidence, not a proxy for acting quality or a completeness gate.
+        evidence['cast'] = {rig: {'parts': samples, 'concept': cast_bindings[rig]['concept']}
+                            for rig, samples in cast_samples.items()}
         evidence['failures'].extend(structured_runtime_failures(errors, chapter))
+        if native_review and native_chapters:
+            from native_review import run_review
+            receipts = await asyncio.to_thread(run_review, base, native_chapters, report.parent / 'native-review')
+            evidence['nativeReview'] = receipts
+            for receipt in receipts:
+                if receipt['passed']:
+                    continue
+                errors.append(f"Papermorph native {receipt['tool']} failed: {receipt['chapter']} (see {receipt['log']})")
+                evidence['failures'].append({
+                    'failureId': f"native:{receipt['chapter']}:{receipt['tool']}",
+                    'ruleId': 'papermorph.native-' + receipt['failureKind'],
+                    'chapter': receipt['chapter'], 'tool': receipt['tool'],
+                    'actual': receipt['diagnostic'], 'relatedFiles': [receipt['log']],
+                    'expected': 'Native tool must complete successfully; artistic findings require director review',
+                })
         evidence['passed'] = not errors
     except Exception as exc:
         errors.append(str(exc))
@@ -315,12 +282,10 @@ if __name__ == '__main__':
     parser.add_argument('--tier', required=True)
     parser.add_argument('--language', required=True)
     parser.add_argument('--cast-bindings', type=Path)
-    parser.add_argument('--partial-cast', action='store_true', help='Pilot scope: require selected artwork for cast actually present; complete books require every cast')
     parser.add_argument('--chapter', choices=[f'ch{i:02d}' for i in range(1, 101)])
-    parser.add_argument('--focus-failure', type=Path, help='Run the specified structured acceptance rule and evidence only')
+    parser.add_argument('--native-review', action='store_true', help='Collect upstream dual-browser, motion, sound and performance evidence')
     args = parser.parse_args()
     bindings = json.loads(args.cast_bindings.read_text()) if args.cast_bindings else None
-    focus = json.loads(args.focus_failure.read_text()) if args.focus_failure else None
-    result = asyncio.run(check(args.book.resolve(), args.report, args.tier, args.language, bindings, args.chapter, args.partial_cast, focus))
+    result = asyncio.run(check(args.book.resolve(), args.report, args.tier, args.language, bindings, args.chapter, args.native_review))
     print(json.dumps(result, ensure_ascii=False))
     raise SystemExit(0 if result['passed'] else 1)

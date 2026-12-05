@@ -1041,17 +1041,14 @@ class WorkflowTest(unittest.TestCase):
             run.return_value.stderr = ''
             def verify(command, **kwargs):
                 if '--report' in command:
-                    if '--focus-failure' in command:
-                        focus = json.loads(Path(command[command.index('--focus-failure') + 1]).read_text())
-                        self.assertEqual(focus['ruleId'], 'cast.articulated-part-motion')
+                    self.assertIn('--native-review', command)
                     Path(command[command.index('--report') + 1]).write_text(json.dumps({'version': 1, 'passed': False, 'errors': ['paperCam requires baked layer arrays'], 'failures': []}))
                     return subprocess.CompletedProcess(command, 1, '', '')
                 return run.return_value
             import subprocess
             run.side_effect = verify
-            focus = {'ruleId': 'cast.articulated-part-motion', 'rigId': 'red', 'file': 'head.png', 'beat': 'one', 'sampleFractions': [0.37]}
             with self.assertRaisesRegex(ValueError, 'baked layer arrays'):
-                self.flow.check_artifact(self.pid, state, folder, chapter='ch01', focus_failure=focus)
+                self.flow.check_artifact(self.pid, state, folder, chapter='ch01')
 
     def test_revision_images_are_validated_and_persisted_with_job(self):
         state = self.intake()

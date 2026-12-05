@@ -450,6 +450,36 @@ class ProductionTest(unittest.TestCase):
                 self.assertEqual(pipeline.data['steps'][5]['validationAttempt'], 1)
                 self.assertTrue(all(s['status'] == 'succeeded' for s in pipeline.data['steps'][1:5]))
 
+    def test_missing_native_browser_preserves_chapter_without_model_repair(self):
+        from workflow import atomic_json
+        p = self.pipeline
+        p.brief = {'task': 'produce', 'title': 'Book', 'tier': 'picture', 'language': 'en',
+                   'visualPackage': {'characters': []}, 'plan': {'chapters': [dict(title='One')]},
+                   'narrationAssets': [dict(audio='one.mp3', timing='one.json')]}
+        p.data['steps'] = [{'id': 'ch01'}]
+        dest = p.folder
+        atomic_json(dest / 'work/one.json', {'dur': 1})
+        def agent(dest, request, instructions):
+            if instructions.startswith('Plan ONLY'):
+                atomic_json(dest / 'work/shot-plans/ch01.json', [dict(scene='room', shot='one',
+                    framing='wide', motion='hold', transition='cut', motivation='intro',
+                    castIds=[], setNames=[], propNames=[], start=0, end=1)])
+            elif instructions.startswith('Implement ONLY'):
+                self.action(dest)
+            else:
+                self.fail('Environment failure must not invoke a repair model')
+        p.agent = Mock(side_effect=agent)
+        def check(*args, **kwargs):
+            atomic_json(dest / 'runtime-check.json', {'failures': [
+                {'failureId': 'artifact', 'ruleId': 'audio.decode'},
+                {'failureId': 'browser', 'ruleId': 'papermorph.native-execution', 'actual': 'Firefox missing'}]})
+            raise ValueError('Native check failed')
+        self.flow.check_artifact.side_effect = check
+        with self.assertRaisesRegex(ValueError, '不调用模型修复环境'):
+            p.chapter(1, dest)
+        self.assertEqual(p.agent.call_count, 2)
+        self.assertTrue((dest / 'work/site/book/ch01/index.html').is_file())
+
     def test_invalid_shot_plan_cannot_modify_outputs_or_complete_chapter(self):
         self.pipeline.brief = {'tier': 'lesson', 'plan': {'chapters': [dict(title='one')]}, 'narrationAssets': [dict(timing='timing.json')]}
         self.pipeline.data['steps'] = [{'id': 'ch01'}]

@@ -239,7 +239,7 @@ def failure_category(error):
     message = str(error).casefold()
     if any(token in message for token in ('timed out', 'timeout', '超时')):
         return 'task_timeout'
-    if any(token in message for token in ('chromium', 'browser acceptance unavailable', '宿主浏览器验收不可用')):
+    if any(token in message for token in ('chromium', 'firefox', 'browser acceptance unavailable', '宿主浏览器验收不可用', '原生检查执行失败')):
         return 'executor_start_failure'
     if any(token in message for token in ('acceptance rejected', '艺术验收', 'artistic_acceptance')):
         return 'artistic_acceptance_failure'
@@ -562,10 +562,10 @@ class Production:
         if missing:
             raise ValueError('制作环境缺少: ' + ', '.join(missing))
         command = ['uv', 'run', '--with', 'playwright==1.58.0', 'python', '-c',
-                   'from playwright.sync_api import sync_playwright\nwith sync_playwright() as p:\n b=p.chromium.launch(); b.close()']
+                   'from playwright.sync_api import sync_playwright\nwith sync_playwright() as p:\n for engine in (p.chromium, p.firefox):\n  b=engine.launch(); b.close()']
         result = subprocess.run(command, capture_output=True, text=True, timeout=120)
         if result.returncode:
-            raise ValueError('宿主 Chromium 启动失败，制作尚未开始: ' + result.stderr[-1200:])
+            raise ValueError('宿主 Chromium/Firefox 启动失败，制作尚未开始: ' + result.stderr[-1200:])
 
     def shared_design(self, dest):
         request = copy.deepcopy(self.brief)
@@ -701,22 +701,22 @@ class Production:
         request = authoring_request
         before = protected(dest / 'work', chapter_id, self.brief['tier'])
         attached_image_instruction = (' Inspect each image in revision-feedback/images and use it as concrete visual evidence.' if request.get('feedbackImages') else '')
-        self.agent(dest, request, f'Implement ONLY chapter {number} ({chapter_id}) from request.json.shotPlan and shared-kit.md. Read only the references and engine files listed in request.json. Use only the supplied chapter audio and timing; no TTS regeneration. The request contains only the cast, sets and props selected by this chapter\'s shot plan. Reuse the baked shared assets; shared site assets and ALL other chapter pages are immutable. For scroll/explore increment the single page with only this chapter/section; preserve earlier sections. Do not modify cover/navigation. Do not run browser tools; the host independently runs lint and Chromium. Write a chapter report; implement no other chapter.' + attached_image_instruction)
+        self.agent(dest, request, f'Implement ONLY chapter {number} ({chapter_id}) from request.json.shotPlan and shared-kit.md. Read only the references and engine files listed in request.json. Use only the supplied chapter audio and timing; no TTS regeneration. The request contains only the cast, sets and props selected by this chapter\'s shot plan. Reuse the baked shared assets; shared site assets and ALL other chapter pages are immutable. For scroll/explore increment the single page with only this chapter/section; preserve earlier sections. Do not modify cover/navigation. Do not run browser tools; the host independently runs native Papermorph checks and review evidence capture. Write a chapter report; implement no other chapter.' + attached_image_instruction)
         if protected(dest / 'work', chapter_id, self.brief['tier']) != before:
             raise ValueError(f'第 {number} 章修改了共享素材或其他已确认章节，未保存此版本')
         self.phase('checks')
         (dest / 'result.txt').write_text(f'第 {number} 章制作与验收')
         def progress(phase):
             self.phase(phase)
-        def verify(mode, focus=None):
+        def verify(mode):
             record = self.data['steps'][-1]
             record['validationAttempt'] = record.get('validationAttempt', 0) + 1
-            entry = {'mode': mode, 'startedAt': time.time(), 'focusFailureId': focus.get('failureId') if focus else None}
+            entry = {'mode': mode, 'startedAt': time.time(), 'scope': 'complete-chapter'}
             record.setdefault('acceptanceChecks', []).append(entry)
             self.save()
             try:
                 result = self.flow.check_artifact(self.pid, self.state, dest, chapter=chapter_id,
-                                                  focus_failure=focus, progress=progress)
+                                                  progress=progress)
             except Exception as exc:
                 entry.update(status='failed', failureCategory=failure_category(exc), error=str(exc), finishedAt=time.time())
                 entry['durationSeconds'] = round(entry['finishedAt'] - entry['startedAt'], 3)
@@ -738,9 +738,13 @@ class Production:
                 except (OSError, ValueError):
                     report = {}
                 failures = report.get('failures', [])
-                failure = next((item for item in failures
+                execution_failure = next((item for item in failures if isinstance(item, dict)
+                                          and item.get('ruleId') == 'papermorph.native-execution'), None)
+                failure = execution_failure or next((item for item in failures
                                 if isinstance(item, dict) and item.get('failureId')
                                 and item.get('failureId') not in handled_failures), None)
+                if failure and failure.get('ruleId') == 'papermorph.native-execution':
+                    raise ValueError('Papermorph 原生检查执行失败，保留产物，不调用模型修复环境: ' + str(failure.get('actual', ''))[-2000:]) from exc
                 category = ('artistic_acceptance' if failure and failure.get('ruleId', '').startswith('cast.')
                             else 'artifact_validation')
                 failure_id = failure.get('failureId') if failure else f'{category}:{chapter_id}:{str(exc)[:160]}'
@@ -758,14 +762,10 @@ class Production:
                               'failure': failure, 'evidenceFile': 'runtime-check.json'}
                 request['acceptanceFailure'] = diagnostic
                 progress('repair')
-                recheck = ('The host will first rerun this exact character-part motion check, then complete chapter acceptance.'
-                           if failure.get('ruleId') == 'cast.articulated-part-motion'
-                           else 'After repair the host will rerun complete chapter acceptance; this rule has no separate targeted checker.')
+                recheck = 'After repair the host reruns full chapter acceptance including native Papermorph review tools.'
                 self.agent(dest, request, f'Host acceptance rejected ONLY chapter {number}. request.json.acceptanceFailure.failure is the sole issue to fix. Preserve all unrelated output. Do not modify shared kit, other chapters, cover/navigation or approved narration. No browser tools. {recheck}')
                 if protected(dest / 'work', chapter_id, self.brief['tier']) != before:
                     raise ValueError('修复步骤改动了共享素材或其他章节，未保存此版本')
-                if failure.get('ruleId') == 'cast.articulated-part-motion':
-                    verify('targeted-rule', failure)
                 progress('chapter-check')
                 try:
                     verify('full-chapter-after-repair')
@@ -779,12 +779,15 @@ class Production:
         for path in sorted(self.folder.glob('*.png')):
             shutil.copyfile(path, evidence / path.name)
         shutil.copyfile(self.folder / 'runtime-check.json', evidence / 'runtime-check.json')
+        native = self.folder / 'native-review'
+        if native.is_dir():
+            shutil.copytree(native, evidence / 'native-review', dirs_exist_ok=True)
         from workflow import atomic_json
         request = {'title': self.brief['title'], 'language': self.brief['language'], 'tier': self.brief['tier'],
                    'plan': {**self.brief['plan'], 'chapters': self.brief['plan']['chapters'][:self.data['totalChapters']]},
                    'visualPackage': self.brief['visualPackage'], 'evidenceDirectory': 'review-evidence', 'feedback': self.brief['feedback']}
         before = checkpoint_files(dest / 'work')
-        self.agent(dest, request, 'Act as the independent director reviewing the delivered candidate, not as its author. Do not alter production files. Read ONLY request.json, the relevant core/review.md guidance, review-evidence/runtime-check.json, and inspect actual screenshot images in review-evidence. Compare selected character reference images, scene composition, prop occlusion, shot-to-shot causal continuity, narration/storyboard and verified timing. Review this produced scope only. Technical checks alone are not director approval. Write director-review.json as {"passed":boolean,"summary":string,"findings":[{"chapter":integer,"shot":string,"severity":"blocking"|"suggestion","description":string}]}. Each finding must cite a concrete visible frame or exact shot/code evidence. No invented defects. passed must be false if any blocking issue exists. State limits of sampled-frame review in summary. Do not launch browsers or produce new art/audio/chapters.')
+        self.agent(dest, request, 'Act as the independent director reviewing the delivered candidate, not as its author. Do not alter production files. Read ONLY request.json, the relevant core/review.md guidance, review-evidence/runtime-check.json, and inspect the native-review contact strips, cut sheets, still.tsv/still.log, playlog frames and sound/caption logs, perf reports and screenshots in review-evidence. Still stretches are prompts for judgement, not automatically defects. Cite beat-clock times and assess intended holds against the storyboard. Compare selected character reference images, scene composition, prop occlusion, shot-to-shot causal continuity, narration/storyboard and verified timing. Review this produced scope only. Technical checks alone are not director approval. Write director-review.json as {"passed":boolean,"summary":string,"findings":[{"chapter":integer,"shot":string,"severity":"blocking"|"suggestion","description":string}]}. Each finding must cite a concrete visible frame or exact shot/code evidence. No invented defects. passed must be false if any blocking issue exists. State limits of sampled-frame review in summary. Do not launch browsers or produce new art/audio/chapters.')
         if checkpoint_files(dest / 'work') != before:
             raise ValueError('导演审查改动了制作文件，审查结果无效')
         path = dest / 'work/director-review.json'
@@ -823,7 +826,7 @@ class Production:
         # tool fingerprint belongs only to the step that consumes that tool.
         from workflow import ROOT, SKILL
         tools = {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest()
-                 for p in [ROOT / 'studio/production.py', ROOT / 'studio/runtime_check.py', ROOT / 'studio/cast_assets.py', ROOT / 'studio/workflow.py', *sorted((ROOT / 'engine').rglob('*.js')), *sorted((SKILL / 'scripts').glob('*.py'))]}
+                 for p in [ROOT / 'studio/production.py', ROOT / 'studio/runtime_check.py', ROOT / 'studio/native_review.py', ROOT / 'studio/cast_assets.py', ROOT / 'studio/workflow.py', *sorted((ROOT / 'engine').rglob('*.js')), *sorted((SKILL / 'scripts').glob('*.py'))]}
         shared_inputs = {'title': self.brief['title'], 'visual': self.brief['visualPackage'], 'tier': self.brief['tier'], 'language': self.brief['language']}
         if self.brief['task'] == 'continue':
             try:
@@ -847,7 +850,7 @@ class Production:
         self.step('shared-cast', 'shared_cast', {'visual': self.brief['visualPackage'], 'tools': cast_tools}, self.cast, strict_tools=True)
         self.step('shared-bake', 'shared_bake', {'sets': files(self.work / 'books'), 'tools': bake_tools}, lambda dest: self.bake(dest, original_sketches), strict_tools=True)
         validation_tools = {name: value for name, value in tools.items()
-                            if name.endswith(('studio/production.py', 'studio/runtime_check.py', 'studio/cast_assets.py', 'studio/workflow.py'))
+                            if name.endswith(('studio/production.py', 'studio/runtime_check.py', 'studio/native_review.py', 'studio/cast_assets.py', 'studio/workflow.py'))
                             or name.startswith('engine/') or '/scripts/' in name}
         self.step('shared-validate', 'shared_validate', {'visual': self.brief['visualPackage'], 'task': self.brief['task'], 'rebuildPilot': self.rebuild_pilot, 'tools': validation_tools}, lambda dest: self.shared_validate(dest, original, manifests), strict_tools=True)
         first = 2 if self.brief['task'] == 'continue' and not self.rebuild_pilot else 1
