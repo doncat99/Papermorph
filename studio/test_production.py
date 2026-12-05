@@ -42,6 +42,77 @@ class ProductionTest(unittest.TestCase):
         self.assertEqual(saved['steps'][0]['status'], 'failed')
         self.assertEqual(saved['completedChapters'], [])
 
+    def test_retry_resumes_matching_failed_step_partial_work(self):
+        def broken(dest):
+            partial = dest / 'work/books/book/shared-kit.md'
+            partial.parent.mkdir(parents=True)
+            partial.write_text('cast and sets already prepared')
+            raise ValueError('upstream timeout')
+        with self.assertRaisesRegex(ValueError, 'timeout'):
+            self.pipeline.step('shared-design', 'design', {'story': 'A'}, broken)
+        retry = self.make('two', 'one')
+        self.flow.read.return_value['job']['id'] = 'two'
+        seen = []
+        def finish(dest):
+            partial = dest / 'work/books/book/shared-kit.md'
+            seen.append(partial.read_text() if partial.exists() else None)
+            partial.write_text('complete')
+        retry.step('shared-design', 'design', {'story': 'A'}, finish)
+        self.assertEqual(seen, ['cast and sets already prepared'])
+        self.assertEqual(retry.data['steps'][0]['resumeMode'], 'partial')
+        self.assertEqual(retry.data['steps'][0]['resumedFrom'], 'one')
+
+    def test_changed_inputs_and_symlinked_partial_work_start_clean(self):
+        def broken(dest):
+            marker = dest / 'work/partial.txt'
+            marker.write_text('old result')
+            raise ValueError('failed')
+        with self.assertRaisesRegex(ValueError, 'failed'):
+            self.pipeline.step('chapter', 'chapter', {'story': 'A'}, broken)
+        retry = self.make('two', 'one')
+        self.flow.read.return_value['job']['id'] = 'two'
+        seen = []
+        retry.step('chapter', 'chapter', {'story': 'B'}, lambda dest: seen.append((dest / 'work/partial.txt').exists()))
+        self.assertEqual(seen, [False])
+
+        unsafe = self.make('unsafe')
+        self.flow.read.return_value['job']['id'] = 'unsafe'
+        def broken_with_link(dest):
+            (dest / 'work/outside').symlink_to(self.root)
+            raise ValueError('failed')
+        with self.assertRaisesRegex(ValueError, 'failed'):
+            unsafe.step('chapter', 'chapter', {'story': 'A'}, broken_with_link)
+        retry = self.make('three', 'unsafe')
+        self.flow.read.return_value['job']['id'] = 'three'
+        seen = []
+        retry.step('chapter', 'chapter', {'story': 'A'}, lambda dest: seen.append((dest / 'work/outside').exists()))
+        self.assertEqual(seen, [False])
+
+    def test_legacy_failed_step_resumes_only_with_matching_snapshot(self):
+        state = {'job': {'id': 'one', 'feedback': '', 'feedbackImages': []}, 'plan': {'story': 'A'},
+                 'intake': {'tier': 'picture'}, 'sources': [], 'chapterAudioStatus': [],
+                 'contract': {'artifacts': {'visualPackage': {'package': {'style': 'paper'}}}}}
+        self.pipeline.state = state
+        self.pipeline.brief = {'title': 'Book', 'tier': 'picture', 'language': 'en', 'visualPackage': {'style': 'paper'}, 'feedback': ''}
+        def broken(dest):
+            (dest / 'work/partial.txt').write_text('legacy partial')
+            (dest / 'work/request.json').write_text(json.dumps(self.pipeline.brief))
+            raise ValueError('failed')
+        with self.assertRaisesRegex(ValueError, 'failed'):
+            self.pipeline.step('shared-design', 'design', {'story': 'A'}, broken)
+        saved = json.loads(self.pipeline.path.read_text())
+        saved['steps'][0].pop('resumeKey')
+        saved['steps'][0].pop('baseOutput')
+        self.pipeline.path.write_text(json.dumps(saved))
+        (self.pipeline.folder / 'snapshot.json').write_text(json.dumps(state))
+        retry_state = json.loads(json.dumps(state))
+        retry_state['job'] = {'id': 'two', 'status': 'running', 'feedback': '', 'feedbackImages': [], 'resumeJobId': 'one'}
+        retry = Production(self.flow, 'project', retry_state, self.root / 'two', self.pipeline.brief, '')
+        self.flow.read.return_value['job']['id'] = 'two'
+        seen = []
+        retry.step('shared-design', 'design', {'story': 'A'}, lambda dest: seen.append((dest / 'work/partial.txt').read_text()))
+        self.assertEqual(seen, ['legacy partial'])
+
     def test_retry_reuses_only_matching_receipt_and_output(self):
         self.pipeline.step('ch01', 'chapter', {'text': 'A'}, self.action, chapter=1)
         retry = self.make('two', 'one')

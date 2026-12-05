@@ -801,6 +801,8 @@ class Workflow:
             if kind == 'revise' and (not state.get('artifact') or not isinstance(feedback, str) or not feedback.strip() or len(feedback) > 5000):
                 raise ValueError('请先生成样片并填写修改意见（最多 5000 字）')
             previous_job = state.get('job') or {}
+            retry_source_id = (previous_job.get('id') if previous_job.get('kind') == kind
+                               and previous_job.get('status') in ('failed', 'interrupted', 'cancelled') else '')
             pilot_id = (state.get('artifact') or {}).get('jobId')
             # Older continuation jobs cleared approval before writing their snapshot.
             # Their successful admission proves approval only for that exact snapshot.
@@ -832,9 +834,10 @@ class Workflow:
             if kind in ('produce', 'revise', 'continue') and state['contract']['artifacts']['soundPackage'].get('status') != 'aligned':
                 raise ValueError('每章旁白都必须有匹配的音频和逐词时间')
             job_id = uuid.uuid4().hex
-            state['job'] = {'id': job_id, 'kind': kind, 'status': 'running', 'started': time.time(), 'error': '', 'feedback': feedback, 'feedbackImages': [{'name': image['name'], 'size': image['size']} for image in clean_images]}
-            if kind in ('produce', 'revise', 'continue') and previous_job.get('kind') == kind and previous_job.get('status') in ('failed', 'interrupted', 'cancelled'):
-                state['job']['resumeJobId'] = previous_job['id']
+            retry_images = clean_images or (previous_job.get('feedbackImages', []) if retry_source_id else [])
+            state['job'] = {'id': job_id, 'kind': kind, 'status': 'running', 'started': time.time(), 'error': '', 'feedback': feedback, 'feedbackImages': [{'name': image['name'], 'size': image['size']} for image in clean_images] if clean_images else retry_images}
+            if kind in ('produce', 'revise', 'continue') and retry_source_id:
+                state['job']['resumeJobId'] = retry_source_id
             if kind == 'continue':
                 state['job']['approvedPilotJobId'] = pilot_id
             if return_stage:
@@ -869,6 +872,10 @@ class Workflow:
                 image_dir.mkdir()
                 for index, image in enumerate(clean_images, 1):
                     (image_dir / f'{index:02d}-{image["name"]}').write_bytes(base64.b64decode(image['data']))
+            elif retry_source_id:
+                prior_images = self.folder(pid) / 'jobs' / retry_source_id / 'feedback-images'
+                if prior_images.is_dir():
+                    shutil.copytree(prior_images, folder / 'feedback-images')
             with (folder / 'snapshot.json').open('w') as snapshot:
                 json.dump(state, snapshot, ensure_ascii=False)
             lock_handle = (folder / 'worker.lock').open('a+')
@@ -1069,7 +1076,8 @@ class Workflow:
                         current = self.read(pid)['job']
                         if current['id'] != job['id'] or current['status'] != 'running':
                             raise ValueError('任务已停止')
-                        process = subprocess.Popen(command + [prompt], stdin=subprocess.DEVNULL, stdout=log,
+                        retry_prompt = (prompt + '\n\nThis is a retry of the same failed step. Inspect the existing working files first, preserve valid completed work, and continue from the point of failure instead of recreating it. Verify existing outputs against the request.') if attempt else prompt
+                        process = subprocess.Popen(command + [retry_prompt], stdin=subprocess.DEVNULL, stdout=log,
                             stderr=subprocess.STDOUT, start_new_session=True,
                             env={**os.environ, 'UV_CACHE_DIR': str(cache / 'uv'), 'HF_HOME': str(cache / 'huggingface')})
                         self.processes[pid] = process

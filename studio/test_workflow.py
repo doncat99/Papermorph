@@ -942,6 +942,13 @@ class WorkflowTest(unittest.TestCase):
         folder = self.flow.folder(self.pid) / 'jobs' / started['job']['id']
         self.assertEqual((folder / 'feedback-images/01-overlap.png').read_bytes(), buffer.getvalue())
         self.assertEqual(started['job']['feedbackImages'][0]['name'], 'overlap.png')
+        started['job']['status'] = 'failed'
+        self.flow.write(self.pid, started)
+        with patch.object(self.flow, 'available', return_value={'available': True}), patch('workflow.subprocess.Popen'):
+            retried = self.flow.start(self.pid, 'revise', 'Fix the overlap')
+        retry_folder = self.flow.folder(self.pid) / 'jobs' / retried['job']['id']
+        self.assertEqual((retry_folder / 'feedback-images/01-overlap.png').read_bytes(), buffer.getvalue())
+        self.assertEqual(retried['job']['feedbackImages'], started['job']['feedbackImages'])
 
     def test_animatic_gate_requires_audio_and_timings_for_every_chapter(self):
         self.approved_plan(chapters=2)

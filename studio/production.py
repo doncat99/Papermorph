@@ -40,6 +40,32 @@ def copy_output(source, target):
             shutil.copytree(source / name, dest)
 
 
+def safe_tree(root):
+    """Refuse recovery copies that could follow a link outside the job."""
+    if root.is_symlink() or not root.is_dir():
+        return False
+    return not any(path.is_symlink() for path in root.rglob('*'))
+
+
+def resume_digest(inputs, previous_output):
+    # Tool source hashes invalidate completed receipts, but should not discard
+    # useful partial work when the approved user inputs and prior output match.
+    stable = {key: value for key, value in inputs.items() if key != 'tools'}
+    return digest({'version': VERSION, 'inputs': stable, 'previousOutput': previous_output})
+
+
+def visual_asset_hashes(work, package):
+    result = {}
+    root = work.resolve()
+    for character in package.get('characters', []):
+        reference = character.get('imageReference')
+        if reference:
+            path = work / reference
+            resolved = path.resolve()
+            result[reference] = hashlib.sha256(path.read_bytes()).hexdigest() if resolved.is_relative_to(root) and path.is_file() and not path.is_symlink() else None
+    return result
+
+
 def protected(work, chapter, tier):
     """Shared assets and previously accepted chapters are immutable during chapter jobs."""
     result = {}
@@ -84,8 +110,13 @@ class Production:
 
     def step(self, key, label, inputs, action, chapter=None):
         self.alive()
-        token = digest({'version': VERSION, 'inputs': inputs, 'previousOutput': checkpoint_files(self.work)})
-        record = {'id': key, 'label': label, 'chapter': chapter, 'status': 'running', 'startedAt': time.time(), 'inputKey': token}
+        base_output = checkpoint_files(self.work)
+        token = digest({'version': VERSION, 'inputs': inputs, 'previousOutput': base_output})
+        resume_inputs = {**inputs, 'title': self.brief.get('title'),
+                         'visualAssetHashes': visual_asset_hashes(self.work, self.brief.get('visualPackage', {}))}
+        resume_token = resume_digest(resume_inputs, base_output)
+        record = {'id': key, 'label': label, 'chapter': chapter, 'status': 'running', 'startedAt': time.time(),
+                  'inputKey': token, 'resumeKey': resume_token, 'baseOutput': base_output}
         self.data['steps'].append(record)
         self.data['activeStep'] = key
         self.save()
@@ -96,7 +127,11 @@ class Production:
                 prior_folder, manifest = self.previous
                 prior = next((s for s in manifest['steps'] if s['id'] == key and s.get('inputKey') == token and s['status'] == 'succeeded'), None)
                 prior_work = prior_folder / 'steps' / key / 'work'
-                if prior and prior.get('output') == checkpoint_files(prior_work) and any(prior['output'].values()):
+                try:
+                    reusable = prior and prior.get('output') == checkpoint_files(prior_work) and any(prior['output'].values())
+                except (OSError, ValueError):
+                    reusable = False
+                if reusable:
                     copy_output(prior_work, self.work)
                     shutil.copytree(prior_work, destination / 'work')
                     record.update(status='succeeded', reusedFrom=manifest['jobId'], output=prior['output'], finishedAt=time.time())
@@ -104,8 +139,57 @@ class Production:
                         self.data['completedChapters'].append(chapter)
                     self.save()
                     return
-            # Candidate changes are isolated. A failed chapter cannot corrupt a checkpoint.
-            shutil.copytree(self.work, destination / 'work', ignore=shutil.ignore_patterns('.git', '__pycache__', '.venv', 'node_modules'))
+                failed = next((s for s in reversed(manifest['steps']) if s['id'] == key and s.get('status') in ('failed', 'running')), None)
+                failed_work = prior_folder / 'steps' / key / 'work'
+                can_resume = bool(failed and safe_tree(failed_work))
+                if can_resume and failed.get('resumeKey'):
+                    can_resume = failed['resumeKey'] == resume_token
+                elif can_resume:
+                    # Older receipts predate resumeKey. Require the job snapshot and
+                    # every relevant user-owned input recorded in it to be unchanged.
+                    try:
+                        old_state = json.loads((prior_folder / 'snapshot.json').read_text())
+                        old_request = json.loads((failed_work / 'request.json').read_text())
+                        old_visual = old_state.get('contract', {}).get('artifacts', {}).get('visualPackage', {}).get('package')
+                        new_visual = self.state.get('contract', {}).get('artifacts', {}).get('visualPackage', {}).get('package')
+                        can_resume = all(old_state.get(field) == self.state.get(field)
+                                         for field in ('plan', 'intake', 'sources', 'chapterAudioStatus'))
+                        can_resume = can_resume and old_visual == new_visual
+                        can_resume = can_resume and all(old_request.get(field) == self.brief.get(field)
+                                                        for field in ('title', 'tier', 'language', 'visualPackage', 'feedback'))
+                        old_job = old_state.get('job', {})
+                        current_job = self.state.get('job', {})
+                        can_resume = can_resume and old_job.get('feedback', '') == self.brief.get('feedback', '')
+                        can_resume = can_resume and old_job.get('feedbackImages', []) == current_job.get('feedbackImages', [])
+                        for asset in old_request.get('narrationAssets', []):
+                            for field in ('audio', 'timing'):
+                                old_file, new_file = failed_work / asset[field], self.work / asset[field]
+                                if not old_file.is_file() or not new_file.is_file() or new_file.is_symlink() or hashlib.sha256(old_file.read_bytes()).digest() != hashlib.sha256(new_file.read_bytes()).digest():
+                                    can_resume = False
+                        for character in self.brief.get('visualPackage', {}).get('characters', []):
+                            reference = character.get('imageReference')
+                            if reference:
+                                old_file, new_file = failed_work / reference, self.work / reference
+                                if not old_file.is_file() or not new_file.is_file() or hashlib.sha256(old_file.read_bytes()).digest() != hashlib.sha256(new_file.read_bytes()).digest():
+                                    can_resume = False
+                        old_feedback = failed_work / 'revision-feedback/images'
+                        new_feedback = self.work / 'revision-feedback/images'
+                        can_resume = can_resume and files(old_feedback) == files(new_feedback) if old_feedback.exists() or new_feedback.exists() else can_resume
+                    except (OSError, ValueError, TypeError):
+                        can_resume = False
+                if can_resume and failed.get('baseOutput') is not None:
+                    can_resume = failed['baseOutput'] == base_output
+                if can_resume:
+                    # The failed candidate is isolated from accepted work. Resume it
+                    # in a new job directory, retaining generated files and request context.
+                    shutil.copytree(failed_work, destination / 'work')
+                    record.update(resumedFrom=manifest['jobId'], resumeMode='partial')
+                    self.save()
+                else:
+                    shutil.copytree(self.work, destination / 'work', ignore=shutil.ignore_patterns('.git', '__pycache__', '.venv', 'node_modules'))
+            else:
+                # Candidate changes are isolated. A failed chapter cannot corrupt a checkpoint.
+                shutil.copytree(self.work, destination / 'work', ignore=shutil.ignore_patterns('.git', '__pycache__', '.venv', 'node_modules'))
             action(destination)
             self.alive()
             record['output'] = checkpoint_files(destination / 'work')
@@ -122,7 +206,9 @@ class Production:
     def agent(self, destination, request, instructions, seconds):
         from workflow import atomic_json
         atomic_json(destination / 'work' / 'request.json', request)
-        self.flow.production_agent(self.pid, self.state, destination, self.prompt + '\n\nCURRENT HOST STEP (only this scope):\n' + instructions, seconds)
+        resume = ('RESUMING THIS FAILED STEP: inspect existing files first; preserve valid completed work, repair or finish only missing/incomplete outputs, and do not restart completed work from scratch. Verify existing outputs against the current request before relying on them.\n\n'
+                  if self.data['steps'][-1].get('resumeMode') == 'partial' else '')
+        self.flow.production_agent(self.pid, self.state, destination, self.prompt + '\n\n' + resume + 'CURRENT HOST STEP (only this scope):\n' + instructions, seconds)
 
     def preflight(self):
         missing = [name for name in ('uv', 'node', 'ffprobe', 'ffmpeg') if not shutil.which(name)]

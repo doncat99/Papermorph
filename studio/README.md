@@ -80,11 +80,15 @@ Pixel provenance and sampled joint motion do not replace director review: silhou
 
 `jobs/<id>/pipeline.json` is the durable source for the progress list and verified
 chapter count. The UI does not infer completion from agent log keywords. Each
-step has an isolated `steps/<step>/work`, input key, timestamps, logs, and an output
-fingerprint. The original pilot and last accepted workspace remain intact on
-failure or cancellation. Retry uses the prior pipeline receipts only when the
-inputs, dependency output, tool versions and checkpoint file hashes still match.
-Old jobs without receipts are not silently adopted as completed work.
+step has an isolated `steps/<step>/work`, input and resume keys, timestamps, logs,
+and an output fingerprint. The original pilot and last accepted workspace remain
+intact on failure or cancellation. Retry reuses completed steps only when inputs,
+dependency output, tool versions and checkpoint file hashes still match. It can
+also continue the failed step from its saved candidate when approved inputs and
+the prior output match; this partial work is revalidated before it is promoted.
+Older failed jobs without resume keys require a matching job snapshot and safe
+working tree. Changed inputs or symlinks discard partial recovery and start a clean
+candidate. Old jobs without success receipts are not adopted as completed work.
 
 Shared cast, sets, props and sound assets are prepared once. Chapters receive only
 their own script and already aligned audio, plus the approved visual contract.
