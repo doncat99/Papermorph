@@ -17,6 +17,22 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
+def codex_session_id(log_path):
+    try:
+        for line in log_path.read_text(encoding='utf-8', errors='replace').splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if event.get('type') == 'thread.started':
+                value = event.get('thread_id') or event.get('session_id')
+                if isinstance(value, str) and len(value) == 36:
+                    return value
+    except OSError:
+        pass
+    return None
+
+
 def files(root):
     result = {}
     for path in sorted(root.rglob('*')):
@@ -103,6 +119,16 @@ class Production:
         self.data['updatedAt'] = time.time()
         atomic_json(self.path, self.data)
 
+    def merge_runtime_metadata(self, record):
+        try:
+            saved = json.loads(self.path.read_text(encoding='utf-8'))
+            runtime = next(item for item in saved['steps'] if item.get('id') == record['id'])
+        except (OSError, ValueError, KeyError, StopIteration):
+            return
+        for key in ('sessionId', 'sessionCwd'):
+            if runtime.get(key):
+                record[key] = runtime[key]
+
     def alive(self):
         job = self.flow.read(self.pid)['job']
         if job['id'] != self.state['job']['id'] or job['status'] != 'running':
@@ -183,7 +209,14 @@ class Production:
                     # The failed candidate is isolated from accepted work. Resume it
                     # in a new job directory, retaining generated files and request context.
                     shutil.copytree(failed_work, destination / 'work')
-                    record.update(resumedFrom=manifest['jobId'], resumeMode='partial')
+                    session_id = failed.get('sessionId') or codex_session_id(prior_folder / 'steps' / key / 'agent.log')
+                    session_cwd = failed.get('sessionCwd') or (str(failed_work.resolve()) if session_id else '')
+                    record.update(resumedFrom=manifest['jobId'],
+                                  resumeMode='session' if session_id and session_cwd else 'files')
+                    if session_id and session_cwd:
+                        record.update(sessionId=session_id, sessionCwd=session_cwd)
+                    else:
+                        record['resumeReason'] = '此断点没有可恢复的 Codex 会话，只恢复了已写入文件。'
                     self.save()
                 else:
                     shutil.copytree(self.work, destination / 'work', ignore=shutil.ignore_patterns('.git', '__pycache__', '.venv', 'node_modules'))
@@ -194,11 +227,13 @@ class Production:
             self.alive()
             record['output'] = checkpoint_files(destination / 'work')
             copy_output(destination / 'work', self.work)
+            self.merge_runtime_metadata(record)
             record.update(status='succeeded', finishedAt=time.time())
             if chapter:
                 self.data['completedChapters'].append(chapter)
             self.save()
         except Exception as exc:
+            self.merge_runtime_metadata(record)
             record.update(status='failed', error=str(exc), finishedAt=time.time())
             self.save()
             raise
@@ -206,9 +241,13 @@ class Production:
     def agent(self, destination, request, instructions, seconds):
         from workflow import atomic_json
         atomic_json(destination / 'work' / 'request.json', request)
-        resume = ('RESUMING THIS FAILED STEP: inspect existing files first; preserve valid completed work, repair or finish only missing/incomplete outputs, and do not restart completed work from scratch. Verify existing outputs against the current request before relying on them.\n\n'
-                  if self.data['steps'][-1].get('resumeMode') == 'partial' else '')
-        self.flow.production_agent(self.pid, self.state, destination, self.prompt + '\n\n' + resume + 'CURRENT HOST STEP (only this scope):\n' + instructions, seconds)
+        resumed = self.data['steps'][-1].get('resumeMode') == 'session'
+        if resumed:
+            prompt = ('Continue this same failed production step from the existing conversation and files. Do not reread source material, repeat completed analysis, or recreate completed outputs. Verify only the outputs needed for this step and finish what remains.\n\n'
+                      'CURRENT HOST STEP (only this scope):\n' + instructions)
+        else:
+            prompt = self.prompt + '\n\nCURRENT HOST STEP (only this scope):\n' + instructions
+        self.flow.production_agent(self.pid, self.state, destination, prompt, seconds)
 
     def preflight(self):
         missing = [name for name in ('uv', 'node', 'ffprobe', 'ffmpeg') if not shutil.which(name)]

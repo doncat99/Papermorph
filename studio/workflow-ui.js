@@ -921,7 +921,8 @@ function renderWorkflow() {
   if(pipeline) for(const step of pipeline.steps||[]) {
     const item=document.createElement('li');
     const label=t(`production.phase.${step.phase||step.label}`);
-    item.textContent=(step.chapter?t('production.chapter',{number:step.chapter})+' · ':'')+label+' · '+t(`production.state.${step.status}`)+(step.reusedFrom?' · '+t('production.reused'):step.resumeMode==='partial'?' · '+t('production.partialResume'):'');
+    const resumed=step.resumeMode==='session'?'production.sessionResume':step.resumeMode==='files'?'production.fileResume':'';
+    item.textContent=(step.chapter?t('production.chapter',{number:step.chapter})+' · ':'')+label+' · '+t(`production.state.${step.status}`)+(step.reusedFrom?' · '+t('production.reused'):resumed?' · '+t(resumed):'');
     item.dataset.state=step.status==='succeeded'?'done':step.status==='running'?'active':'failed';
     if(step.status==='running') item.setAttribute('aria-current','step');
     stepList.append(item);

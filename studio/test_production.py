@@ -42,7 +42,7 @@ class ProductionTest(unittest.TestCase):
         self.assertEqual(saved['steps'][0]['status'], 'failed')
         self.assertEqual(saved['completedChapters'], [])
 
-    def test_retry_resumes_matching_failed_step_partial_work(self):
+    def test_retry_resumes_matching_failed_step_files_when_no_session_was_saved(self):
         def broken(dest):
             partial = dest / 'work/books/book/shared-kit.md'
             partial.parent.mkdir(parents=True)
@@ -59,8 +59,39 @@ class ProductionTest(unittest.TestCase):
             partial.write_text('complete')
         retry.step('shared-design', 'design', {'story': 'A'}, finish)
         self.assertEqual(seen, ['cast and sets already prepared'])
-        self.assertEqual(retry.data['steps'][0]['resumeMode'], 'partial')
+        self.assertEqual(retry.data['steps'][0]['resumeMode'], 'files')
+        self.assertIn('没有可恢复的 Codex 会话', retry.data['steps'][0]['resumeReason'])
         self.assertEqual(retry.data['steps'][0]['resumedFrom'], 'one')
+
+    def test_retry_carries_codex_session_id_and_original_working_directory(self):
+        session_id = '12345678-1234-1234-1234-123456789abc'
+        session_cwd = self.pipeline.folder / 'steps/shared-design/work'
+        def broken(dest):
+            self.action(dest)
+            saved = json.loads(self.pipeline.path.read_text())
+            saved['steps'][0].update(sessionId=session_id, sessionCwd=str(session_cwd))
+            self.pipeline.path.write_text(json.dumps(saved))
+            raise ValueError('interrupted')
+        with self.assertRaisesRegex(ValueError, 'interrupted'):
+            self.pipeline.step('shared-design', 'design', {'story': 'A'}, broken)
+        retry = self.make('two', 'one')
+        self.flow.read.return_value['job']['id'] = 'two'
+        retry.step('shared-design', 'design', {'story': 'A'}, lambda dest: None)
+        record = retry.data['steps'][0]
+        self.assertEqual(record['resumeMode'], 'session')
+        self.assertEqual(record['sessionId'], session_id)
+        self.assertEqual(record['sessionCwd'], str(session_cwd))
+
+    def test_codex_session_retry_sends_only_the_current_step_prompt(self):
+        folder = self.root / 'prompt-step'
+        (folder / 'work').mkdir(parents=True)
+        self.pipeline.folder = folder
+        self.pipeline.prompt = 'FULL BOOK CONTEXT MUST NOT BE SENT AGAIN'
+        self.pipeline.data['steps'] = [{'id': 'shared-design', 'resumeMode': 'session'}]
+        self.pipeline.agent(folder, {'plan': {'summary': 'already in session'}}, 'Prepare only the shared set declarations.', 300)
+        sent_prompt = self.flow.production_agent.call_args.args[3]
+        self.assertNotIn('FULL BOOK CONTEXT MUST NOT BE SENT AGAIN', sent_prompt)
+        self.assertIn('Prepare only the shared set declarations.', sent_prompt)
 
     def test_changed_inputs_and_symlinked_partial_work_start_clean(self):
         def broken(dest):

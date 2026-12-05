@@ -68,6 +68,88 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn('故事内容和人物清单没有被修改', message)
         self.assertNotIn('Agent 执行失败', message)
 
+    def test_production_agent_persists_session_and_retry_uses_resume_command(self):
+        session_id = '12345678-1234-1234-1234-123456789abc'
+        job_id = 'session-start'
+        state = {'job': {'id': job_id, 'status': 'running', 'kind': 'produce'}}
+        self.flow.write(self.pid, state)
+        folder = self.flow.folder(self.pid) / 'jobs' / job_id / 'steps' / 'shared-design'
+        (folder / 'work').mkdir(parents=True)
+        atomic_json(folder.parent.parent / 'pipeline.json', {'steps': [{'id': 'shared-design', 'status': 'running'}]})
+        commands = []
+
+        class Process:
+            pid = 4321
+            def poll(self): return 0
+            def wait(self, *args, **kwargs): return 0
+
+        def popen(command, **kwargs):
+            commands.append((command, kwargs))
+            if len(commands) == 1:
+                kwargs['stdout'].write(json.dumps({'type': 'thread.started', 'thread_id': session_id}) + '\n')
+                kwargs['stdout'].flush()
+            return Process()
+
+        with patch('workflow.subprocess.Popen', side_effect=popen):
+            self.flow.production_agent(self.pid, state, folder, 'produce this scoped step', 5)
+        saved = json.loads((folder.parent.parent / 'pipeline.json').read_text())['steps'][0]
+        self.assertEqual(saved['sessionId'], session_id)
+        self.assertEqual(saved['sessionCwd'], str((folder / 'work').resolve()))
+        self.assertNotIn('--ephemeral', commands[0][0])
+        self.assertIn('--json', commands[0][0])
+
+        retry_id = 'session-retry'
+        retry_state = {'job': {'id': retry_id, 'status': 'running', 'kind': 'produce'}}
+        self.flow.write(self.pid, retry_state)
+        retry = self.flow.folder(self.pid) / 'jobs' / retry_id / 'steps' / 'shared-design'
+        (retry / 'work').mkdir(parents=True)
+        atomic_json(retry.parent.parent / 'pipeline.json', {'steps': [{'id': 'shared-design', 'status': 'running',
+            'sessionId': session_id, 'sessionCwd': saved['sessionCwd'], 'resumeMode': 'session'}]})
+        (folder / 'work' / 'partial-output.txt').write_text('retained model work')
+        with patch('workflow.subprocess.Popen', side_effect=popen):
+            self.flow.production_agent(self.pid, retry_state, retry, 'continue this scoped step', 5)
+        resumed_command, resumed_options = commands[1]
+        self.assertEqual(resumed_command[1:5], ['exec', 'resume', '--json', session_id])
+        self.assertEqual(resumed_command[5:7], ['-o', str(retry / 'result.txt')])
+        self.assertEqual(resumed_options['cwd'], saved['sessionCwd'])
+        self.assertEqual((retry / 'work/partial-output.txt').read_text(), 'retained model work')
+
+    def test_production_agent_upstream_retry_resumes_compactly_without_deleting_worktree(self):
+        session_id = '12345678-1234-1234-1234-123456789abc'
+        job_id = 'upstream-session-retry'
+        state = {'job': {'id': job_id, 'status': 'running', 'kind': 'produce'}}
+        self.flow.write(self.pid, state)
+        folder = self.flow.folder(self.pid) / 'jobs' / job_id / 'steps' / 'shared-design'
+        (folder / 'work').mkdir(parents=True)
+        atomic_json(folder.parent.parent / 'pipeline.json', {'steps': [{'id': 'shared-design', 'status': 'running'}]})
+        output = folder / 'work' / 'completed.txt'
+        output.write_text('keep this work')
+        commands = []
+
+        class Process:
+            pid = 4322
+            def __init__(self, code): self.code = code
+            def poll(self): return self.code
+            def wait(self, *args, **kwargs): return self.code
+
+        def popen(command, **kwargs):
+            commands.append(command)
+            if len(commands) == 1:
+                kwargs['stdout'].write(json.dumps({'type': 'thread.started', 'thread_id': session_id}) + '\n')
+                kwargs['stdout'].write('ERROR: {"error":{"type":"upstream_error"}}\n')
+                kwargs['stdout'].flush()
+                return Process(1)
+            return Process(0)
+
+        with patch('workflow.subprocess.Popen', side_effect=popen):
+            self.flow.production_agent(self.pid, state, folder, 'full initial context and scoped work', 5)
+
+        self.assertEqual(commands[1][1:5], ['exec', 'resume', '--json', session_id])
+        self.assertEqual(commands[1][5:7], ['-o', str(folder / 'result.txt')])
+        self.assertIn('Continue the same production step', commands[1][-1])
+        self.assertNotIn('full initial context', commands[1][-1])
+        self.assertEqual(output.read_text(), 'keep this work')
+
     def test_legacy_visual_failure_is_recovered_as_upstream_error(self):
         state = self.approved_plan()
         state['intake']['tier'] = 'picture'

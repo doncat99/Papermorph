@@ -1056,15 +1056,67 @@ class Workflow:
         return {'artifact': {'jobId': job.get('sourceJobId', job['id']), 'slug': book.name, 'scope': scope, 'report': (folder / 'result.txt').read_text(encoding='utf-8') if (folder / 'result.txt').is_file() else '', 'checks': check.stdout + check.stderr, 'url': f'/generated/{pid}/', 'verification': {'version': 1, 'passed': True, 'castBindingVersion': 1, 'fingerprint': after, 'evidence': str(report)}}, 'artifactApproved': False, 'artifactStale': False}
 
     def production_agent(self, pid, state, folder, prompt, timeout):
-        """One bounded model step; retry transport failures, never the entire book."""
+        """Run one bounded Codex step, resuming its persisted conversation when available."""
         job = state['job']
         cache = self.store.root / '.runtime'
         cache.mkdir(exist_ok=True)
-        command = [CODEX, 'exec', '--ephemeral', '--skip-git-repo-check', '--sandbox', 'workspace-write',
-                   '-c', 'sandbox_workspace_write.network_access=true', '--add-dir', str(cache),
-                   '--color', 'never', '-C', str(folder / 'work'), '-o', str(folder / 'result.txt')]
+        pipeline_path = folder.parent.parent / 'pipeline.json'
+        try:
+            pipeline = json.loads(pipeline_path.read_text(encoding='utf-8'))
+            step = next(item for item in pipeline['steps'] if item.get('id') == folder.name)
+        except (OSError, ValueError, KeyError, StopIteration):
+            pipeline, step = {}, {}
+        session_id = step.get('sessionId')
+        session_cwd = step.get('sessionCwd')
+        if session_id:
+            if not re.fullmatch(r'[0-9a-fA-F-]{36}', session_id) or not session_cwd:
+                raise ValueError('保存的 Codex 会话信息不完整，不能安全续跑。')
+            session_cwd = Path(session_cwd)
+            try:
+                inside_store = session_cwd.resolve().is_relative_to(self.store.root.resolve())
+                safe_session_dir = (inside_store and session_cwd.is_dir() and not session_cwd.is_symlink()
+                                    and not any(path.is_symlink() for path in session_cwd.rglob('*')))
+            except OSError:
+                safe_session_dir = False
+            if not safe_session_dir:
+                raise ValueError('Codex 会话原工作目录已不存在或不安全，不能续跑；为避免隐式重复消耗 token，本次不会退回全新会话。')
+            command = [CODEX, 'exec', 'resume', '--json', session_id,
+                       '-o', str(folder / 'result.txt')]
+            process_cwd = str(session_cwd)
+        else:
+            command = [CODEX, 'exec', '--json', '--skip-git-repo-check', '--sandbox', 'workspace-write',
+                       '-c', 'sandbox_workspace_write.network_access=true', '--add-dir', str(cache),
+                       '--color', 'never', '-C', str(folder / 'work'), '-o', str(folder / 'result.txt')]
+            process_cwd = None
         (folder / 'prompt.txt').write_text(prompt, encoding='utf-8')
         process = None
+
+        def persist_session(found_id, cwd):
+            if not found_id:
+                return
+            try:
+                current = json.loads(pipeline_path.read_text(encoding='utf-8'))
+                active = next(item for item in current['steps'] if item.get('id') == folder.name)
+            except (OSError, ValueError, KeyError, StopIteration):
+                return
+            active.update(sessionId=found_id, sessionCwd=str(cwd))
+            atomic_json(pipeline_path, current)
+
+        def session_from_log(path):
+            try:
+                for line in path.read_text(encoding='utf-8', errors='replace').splitlines():
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    if event.get('type') == 'thread.started':
+                        value = event.get('thread_id') or event.get('session_id')
+                        if isinstance(value, str):
+                            return value
+            except OSError:
+                pass
+            return None
+
         try:
             for attempt in range(2):
                 deadline = time.monotonic() + timeout
@@ -1076,13 +1128,26 @@ class Workflow:
                         current = self.read(pid)['job']
                         if current['id'] != job['id'] or current['status'] != 'running':
                             raise ValueError('任务已停止')
-                        retry_prompt = (prompt + '\n\nThis is a retry of the same failed step. Inspect the existing working files first, preserve valid completed work, and continue from the point of failure instead of recreating it. Verify existing outputs against the request.') if attempt else prompt
-                        process = subprocess.Popen(command + [retry_prompt], stdin=subprocess.DEVNULL, stdout=log,
+                        if attempt and session_id:
+                            retry_prompt = ('Continue the same production step in this Codex session. Inspect only the failed or incomplete outputs, preserve completed work, and finish the current step. Do not repeat the original analysis or recreate completed files.')
+                        elif attempt:
+                            retry_prompt = (prompt + '\n\nThis is a retry of the same failed step. Inspect the existing working files first, preserve valid completed work, and continue from the point of failure instead of recreating it. Verify existing outputs against the request.')
+                        else:
+                            retry_prompt = prompt
+                        invocation = command + [retry_prompt]
+                        process = subprocess.Popen(invocation, stdin=subprocess.DEVNULL, stdout=log,
                             stderr=subprocess.STDOUT, start_new_session=True,
-                            env={**os.environ, 'UV_CACHE_DIR': str(cache / 'uv'), 'HF_HOME': str(cache / 'huggingface')})
+                            env={**os.environ, 'UV_CACHE_DIR': str(cache / 'uv'), 'HF_HOME': str(cache / 'huggingface')},
+                            **({'cwd': process_cwd} if process_cwd else {}))
                         self.processes[pid] = process
                         atomic_json(folder / 'execution.json', {'pid': process.pid, 'startedAt': time.time(), 'attempt': attempt + 1, 'timeoutSeconds': timeout})
                     while process.poll() is None:
+                        found_id = session_from_log(folder / 'agent.log')
+                        if found_id:
+                            session_id = found_id
+                            if not session_cwd:
+                                session_cwd = str((folder / 'work').resolve())
+                            persist_session(session_id, session_cwd)
                         current = self.read(pid)['job']
                         if current['id'] != job['id'] or current['status'] != 'running' or time.monotonic() >= deadline:
                             os.killpg(process.pid, signal.SIGTERM)
@@ -1098,11 +1163,38 @@ class Workflow:
                         time.sleep(1)
                     code = process.wait()
                 text = (folder / 'agent.log').read_text(encoding='utf-8', errors='replace')
+                found_id = session_from_log(folder / 'agent.log')
+                if found_id:
+                    session_id = found_id
+                    if not session_cwd:
+                        session_cwd = str((folder / 'work').resolve())
+                    persist_session(session_id, session_cwd)
                 with (folder.parent.parent / 'agent.log').open('a', encoding='utf-8') as combined:
                     combined.write('\n--- ' + folder.name + ' ---\n' + text[-18000:])
                 if not code:
+                    if process_cwd and session_cwd:
+                        source = Path(session_cwd)
+                        target = folder / 'work'
+                        try:
+                            safe_source = (source.resolve().is_relative_to(self.store.root.resolve())
+                                           and source.is_dir() and not source.is_symlink()
+                                           and not any(path.is_symlink() for path in source.rglob('*')))
+                            same_worktree = source.resolve() == target.resolve()
+                        except OSError:
+                            safe_source = False
+                            same_worktree = False
+                        if not safe_source or target.is_symlink():
+                            raise ValueError('续跑工作目录包含符号链接或超出项目目录，拒绝复制')
+                        if not same_worktree:
+                            shutil.rmtree(target)
+                            shutil.copytree(source, target)
                     return
                 if attempt == 0 and re.search(r'"type"\s*:\s*"upstream_error"', text):
+                    if session_id and not process_cwd:
+                        command = [CODEX, 'exec', 'resume', '--json', session_id,
+                                   '-o', str(folder / 'result.txt')]
+                        session_cwd = session_cwd or str((folder / 'work').resolve())
+                        process_cwd = session_cwd
                     continue
                 job['failureCode'], message = classify_agent_failure(text, code)
                 raise ValueError(message)
