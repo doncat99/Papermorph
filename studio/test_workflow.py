@@ -97,7 +97,7 @@ class WorkflowTest(unittest.TestCase):
             return Process()
 
         with patch('workflow.subprocess.Popen', side_effect=popen):
-            self.flow.production_agent(self.pid, state, folder, 'produce this scoped step', 5)
+            self.flow.production_agent(self.pid, state, folder, 'produce this scoped step')
         saved = json.loads((folder.parent.parent / 'pipeline.json').read_text())['steps'][0]
         self.assertEqual(saved['sessionId'], session_id)
         self.assertEqual(saved['sessionCwd'], str((folder / 'work').resolve()))
@@ -113,7 +113,7 @@ class WorkflowTest(unittest.TestCase):
             'sessionId': session_id, 'sessionCwd': saved['sessionCwd'], 'resumeMode': 'session'}]})
         (folder / 'work' / 'partial-output.txt').write_text('retained model work')
         with patch('workflow.subprocess.Popen', side_effect=popen):
-            self.flow.production_agent(self.pid, retry_state, retry, 'continue this scoped step', 5)
+            self.flow.production_agent(self.pid, retry_state, retry, 'continue this scoped step')
         resumed_command, resumed_options = commands[1]
         self.assertEqual(resumed_command[1:6], ['exec', 'resume', '--json', '--skip-git-repo-check', session_id])
         self.assertEqual(resumed_command[6:8], ['-o', str(retry / 'result.txt')])
@@ -148,13 +148,38 @@ class WorkflowTest(unittest.TestCase):
             return Process(0)
 
         with patch('workflow.subprocess.Popen', side_effect=popen):
-            self.flow.production_agent(self.pid, state, folder, 'full initial context and scoped work', 5)
+            self.flow.production_agent(self.pid, state, folder, 'full initial context and scoped work')
 
         self.assertEqual(commands[1][1:6], ['exec', 'resume', '--json', '--skip-git-repo-check', session_id])
         self.assertEqual(commands[1][6:8], ['-o', str(folder / 'result.txt')])
         self.assertIn('Continue the same production step', commands[1][-1])
         self.assertNotIn('full initial context', commands[1][-1])
         self.assertEqual(output.read_text(), 'keep this work')
+
+    def test_production_agent_keeps_running_past_previous_five_minute_limit(self):
+        job_id = 'long-running-agent'
+        state = {'job': {'id': job_id, 'status': 'running', 'kind': 'produce'}}
+        self.flow.write(self.pid, state)
+        folder = self.flow.folder(self.pid) / 'jobs' / job_id / 'steps' / 'shared-design'
+        (folder / 'work').mkdir(parents=True)
+        atomic_json(folder.parent.parent / 'pipeline.json', {'steps': [{'id': 'shared-design', 'status': 'running'}]})
+
+        class Process:
+            pid = 4323
+            calls = 0
+            def poll(self):
+                self.calls += 1
+                return 0 if self.calls > 305 else None
+            def wait(self, *args, **kwargs): return 0
+
+        process = Process()
+        with patch('workflow.subprocess.Popen', return_value=process), patch('workflow.time.sleep') as sleep:
+            self.flow.production_agent(self.pid, state, folder, 'continue the scoped step')
+
+        self.assertGreater(process.calls, 300)
+        self.assertGreater(sleep.call_count, 300)
+        execution = json.loads((folder / 'execution.json').read_text())
+        self.assertNotIn('timeoutSeconds', execution)
 
     def test_legacy_visual_failure_is_recovered_as_upstream_error(self):
         state = self.approved_plan()
@@ -1103,7 +1128,7 @@ class WorkflowTest(unittest.TestCase):
         folder = self.flow.folder(self.pid) / 'jobs' / state['job']['id']
         folder.mkdir(parents=True)
         (folder / 'result.txt').write_text('All done!')
-        def complete(pid, state, dest, prompt, timeout):
+        def complete(pid, state, dest, prompt):
             book = dest / 'work/site/book'
             book.mkdir(parents=True, exist_ok=True)
             (book / 'index.html').write_text('<h1>Silent placeholder</h1>')

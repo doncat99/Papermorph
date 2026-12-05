@@ -125,7 +125,7 @@ class ProductionTest(unittest.TestCase):
         self.pipeline.folder = folder
         self.pipeline.prompt = 'FULL BOOK CONTEXT MUST NOT BE SENT AGAIN'
         self.pipeline.data['steps'] = [{'id': 'shared-design', 'resumeMode': 'session'}]
-        self.pipeline.agent(folder, {'plan': {'summary': 'already in session'}}, 'Prepare only the shared set declarations.', 300)
+        self.pipeline.agent(folder, {'plan': {'summary': 'already in session'}}, 'Prepare only the shared set declarations.')
         sent_prompt = self.flow.production_agent.call_args.args[3]
         self.assertNotIn('FULL BOOK CONTEXT MUST NOT BE SENT AGAIN', sent_prompt)
         self.assertIn('Prepare only the shared set declarations.', sent_prompt)
@@ -260,7 +260,7 @@ class ProductionTest(unittest.TestCase):
                 (audio / 'one.mp3').write_bytes(b'audio')
                 atomic_json(audio / 'one.json', {'dur': 1})
                 calls = []
-                def agent(dest, request, instructions, seconds):
+                def agent(dest, request, instructions):
                     calls.append(instructions)
                     work = dest / 'work'
                     if instructions.startswith('Prepare ONLY'):

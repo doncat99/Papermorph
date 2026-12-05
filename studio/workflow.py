@@ -1059,8 +1059,8 @@ class Workflow:
         scope = 'complete' if effective_kind == 'continue' else (state.get('artifact') or {}).get('scope', 'pilot') if effective_kind == 'revise' else 'pilot'
         return {'artifact': {'jobId': job.get('sourceJobId', job['id']), 'slug': book.name, 'scope': scope, 'report': (folder / 'result.txt').read_text(encoding='utf-8') if (folder / 'result.txt').is_file() else '', 'checks': check.stdout + check.stderr, 'url': f'/generated/{pid}/', 'verification': {'version': 1, 'passed': True, 'castBindingVersion': 1, 'fingerprint': after, 'evidence': str(report)}}, 'artifactApproved': False, 'artifactStale': False}
 
-    def production_agent(self, pid, state, folder, prompt, timeout):
-        """Run one bounded Codex step, resuming its persisted conversation when available."""
+    def production_agent(self, pid, state, folder, prompt):
+        """Run one Codex step until completion or explicit cancellation."""
         job = state['job']
         cache = self.store.root / '.runtime'
         cache.mkdir(exist_ok=True)
@@ -1111,7 +1111,6 @@ class Workflow:
 
         try:
             for attempt in range(2):
-                deadline = time.monotonic() + timeout
                 with (folder / 'agent.log').open('a', encoding='utf-8') as log:
                     if attempt:
                         log.write('上游服务暂时失败，自动重试当前步骤（1/1）\n')
@@ -1132,7 +1131,7 @@ class Workflow:
                             env={**os.environ, 'UV_CACHE_DIR': str(cache / 'uv'), 'HF_HOME': str(cache / 'huggingface')},
                             **({'cwd': process_cwd} if process_cwd else {}))
                         self.processes[pid] = process
-                        atomic_json(folder / 'execution.json', {'pid': process.pid, 'startedAt': time.time(), 'attempt': attempt + 1, 'timeoutSeconds': timeout})
+                        atomic_json(folder / 'execution.json', {'pid': process.pid, 'startedAt': time.time(), 'attempt': attempt + 1})
                     while process.poll() is None:
                         found_id = session_from_log(folder / 'agent.log')
                         if found_id:
@@ -1141,7 +1140,7 @@ class Workflow:
                                 session_cwd = str((folder / 'work').resolve())
                             persist_session(session_id, session_cwd)
                         current = self.read(pid)['job']
-                        if current['id'] != job['id'] or current['status'] != 'running' or time.monotonic() >= deadline:
+                        if current['id'] != job['id'] or current['status'] != 'running':
                             os.killpg(process.pid, signal.SIGTERM)
                             try:
                                 process.wait(timeout=10)
@@ -1150,8 +1149,7 @@ class Workflow:
                                 process.wait()
                             if current['status'] != 'running' or current['id'] != job['id']:
                                 raise ValueError('制作已停止，已验收章节保留')
-                            job['failureCode'] = 'step_timeout'
-                            raise ValueError(f'当前制作步骤超过 {timeout // 60} 分钟执行上限，已停止；重试将复用已验收章节。')
+                            raise ValueError('制作已停止，已验收章节保留')
                         time.sleep(1)
                     code = process.wait()
                 text = (folder / 'agent.log').read_text(encoding='utf-8', errors='replace')

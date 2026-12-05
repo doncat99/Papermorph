@@ -285,7 +285,7 @@ class Production:
             self.save()
             raise
 
-    def agent(self, destination, request, instructions, seconds):
+    def agent(self, destination, request, instructions):
         from workflow import atomic_json
         atomic_json(destination / 'work' / 'request.json', request)
         resumed = self.data['steps'][-1].get('resumeMode') == 'session'
@@ -294,7 +294,7 @@ class Production:
                       'CURRENT HOST STEP (only this scope):\n' + instructions)
         else:
             prompt = self.prompt + '\n\nCURRENT HOST STEP (only this scope):\n' + instructions
-        self.flow.production_agent(self.pid, self.state, destination, prompt, seconds)
+        self.flow.production_agent(self.pid, self.state, destination, prompt)
 
     def preflight(self):
         missing = [name for name in ('uv', 'node', 'ffprobe', 'ffmpeg') if not shutil.which(name)]
@@ -314,7 +314,7 @@ class Production:
         request['rebuildPilot'] = self.rebuild_pilot
         request.pop('narrationAssets', None)
         request.pop('sources', None)
-        self.agent(dest, request, 'Prepare ONLY the reusable design declarations for every planned chapter. Create one book scaffold, books/<slug>/art/cast-recipe.json, books/<slug>/art/sets.js and books/<slug>/shared-kit.md. The cast recipe must cut the supplied selected character references into named articulated parts for cast_assets.py; use the exact cast IDs and imageReference files from request.json. sets.js contains only deterministic set drawing functions; the host will bake it. Name exact rig IDs, set names, layer order, props and audio filenames in shared-kit.md. Do not run bake_sets.py or cast_assets.py, do not produce chapters, narration or audio, do not launch browsers, and do not explore tools. Keep accepted chapters byte-identical unless request.rebuildPilot is true. Replace cover template metadata with the actual title. This step must finish with only these small, reviewable declarations.', 300)
+        self.agent(dest, request, 'Prepare ONLY the reusable design declarations for every planned chapter. Create one book scaffold, books/<slug>/art/cast-recipe.json, books/<slug>/art/sets.js and books/<slug>/shared-kit.md. The cast recipe must cut the supplied selected character references into named articulated parts for cast_assets.py; use the exact cast IDs and imageReference files from request.json. sets.js contains only deterministic set drawing functions; the host will bake it. Name exact rig IDs, set names, layer order, props and audio filenames in shared-kit.md. Do not run bake_sets.py or cast_assets.py, do not produce chapters, narration or audio, do not launch browsers, and do not explore tools. Keep accepted chapters byte-identical unless request.rebuildPilot is true. Replace cover template metadata with the actual title. This step must finish with only these small, reviewable declarations.')
 
     def cast(self, dest):
         from workflow import output_book
@@ -398,7 +398,7 @@ class Production:
         plan_before = checkpoint_files(dest / 'work')
         self.data['steps'][-1]['phase'] = 'shotplan'
         self.save()
-        self.agent(dest, request, f'Plan ONLY chapter {number}, not the rest of the book. Read the shared-kit.md. Write shot-plans/{chapter_id}.json as an array of objects with scene, shot, framing, motion, transition, motivation, start, end; times are seconds in this chapter audio. Cover the full narration duration, specify action and causal continuity, select existing sets/cast IDs. Do not change any site/, books/, content/ or tools/ files in this planning step. No browser or audio generation.', 240)
+        self.agent(dest, request, f'Plan ONLY chapter {number}, not the rest of the book. Read the shared-kit.md. Write shot-plans/{chapter_id}.json as an array of objects with scene, shot, framing, motion, transition, motivation, start, end; times are seconds in this chapter audio. Cover the full narration duration, specify action and causal continuity, select existing sets/cast IDs. Do not change any site/, books/, content/ or tools/ files in this planning step. No browser or audio generation.')
         if checkpoint_files(dest / 'work') != plan_before:
             raise ValueError('分镜规划步骤修改了制作文件，未保存此版本')
         if not shot_file.is_file():
@@ -421,7 +421,7 @@ class Production:
         self.data['steps'][-1]['phase'] = 'authoring'
         self.save()
         before = protected(dest / 'work', chapter_id, self.brief['tier'])
-        self.agent(dest, request, f'Implement ONLY chapter {number} ({chapter_id}), from shot-plans/{chapter_id}.json and shared-kit.md. Read only the relevant tier reference and relevant engine API. Use the supplied chapter audio and timings exactly; no TTS regeneration. Reuse the baked shared cast/sets/audio; shared site assets and ALL other chapter pages are immutable. For scroll/explore increment the single page with only this chapter/section; preserve earlier sections. Do not modify cover/navigation here. Do not run browser tools; the host independently runs lint and Chromium after this step. Write a chapter report; do not implement any other chapter.', 900)
+        self.agent(dest, request, f'Implement ONLY chapter {number} ({chapter_id}), from shot-plans/{chapter_id}.json and shared-kit.md. Read only the relevant tier reference and relevant engine API. Use the supplied chapter audio and timings exactly; no TTS regeneration. Reuse the baked shared cast/sets/audio; shared site assets and ALL other chapter pages are immutable. For scroll/explore increment the single page with only this chapter/section; preserve earlier sections. Do not modify cover/navigation here. Do not run browser tools; the host independently runs lint and Chromium after this step. Write a chapter report; do not implement any other chapter.')
         if protected(dest / 'work', chapter_id, self.brief['tier']) != before:
             raise ValueError(f'第 {number} 章修改了共享素材或其他已确认章节，未保存此版本')
         self.data['steps'][-1]['phase'] = 'checks'
@@ -441,7 +441,7 @@ class Production:
                     raise
                 request['acceptanceFailure'] = str(exc)[-3000:]
                 progress('repair')
-                self.agent(dest, request, f'Host acceptance rejected ONLY chapter {number}. Read request.json.acceptanceFailure and fix this chapter only. The shared kit, all other chapters and cover/navigation remain immutable. No browser tools; the host will rerun acceptance. Do not regenerate audio or change approved narration.', 420)
+                self.agent(dest, request, f'Host acceptance rejected ONLY chapter {number}. Read request.json.acceptanceFailure and fix this chapter only. The shared kit, all other chapters and cover/navigation remain immutable. No browser tools; the host will rerun acceptance. Do not regenerate audio or change approved narration.')
                 if protected(dest / 'work', chapter_id, self.brief['tier']) != before:
                     raise ValueError('修复步骤改动了共享素材或其他章节，未保存此版本')
 
@@ -456,7 +456,7 @@ class Production:
                    'plan': {**self.brief['plan'], 'chapters': self.brief['plan']['chapters'][:self.data['totalChapters']]},
                    'visualPackage': self.brief['visualPackage'], 'evidenceDirectory': 'review-evidence', 'feedback': self.brief['feedback']}
         before = checkpoint_files(dest / 'work')
-        self.agent(dest, request, 'Act as the independent director reviewing the delivered candidate, not as its author. Do not alter production files. Read ONLY request.json, the relevant core/review.md guidance, review-evidence/runtime-check.json, and inspect actual screenshot images in review-evidence. Compare selected character reference images, scene composition, prop occlusion, shot-to-shot causal continuity, narration/storyboard and verified timing. Review this produced scope only. Technical checks alone are not director approval. Write director-review.json as {"passed":boolean,"summary":string,"findings":[{"chapter":integer,"shot":string,"severity":"blocking"|"suggestion","description":string}]}. Each finding must cite a concrete visible frame or exact shot/code evidence. No invented defects. passed must be false if any blocking issue exists. State limits of sampled-frame review in summary. Do not launch browsers or produce new art/audio/chapters.', 300)
+        self.agent(dest, request, 'Act as the independent director reviewing the delivered candidate, not as its author. Do not alter production files. Read ONLY request.json, the relevant core/review.md guidance, review-evidence/runtime-check.json, and inspect actual screenshot images in review-evidence. Compare selected character reference images, scene composition, prop occlusion, shot-to-shot causal continuity, narration/storyboard and verified timing. Review this produced scope only. Technical checks alone are not director approval. Write director-review.json as {"passed":boolean,"summary":string,"findings":[{"chapter":integer,"shot":string,"severity":"blocking"|"suggestion","description":string}]}. Each finding must cite a concrete visible frame or exact shot/code evidence. No invented defects. passed must be false if any blocking issue exists. State limits of sampled-frame review in summary. Do not launch browsers or produce new art/audio/chapters.')
         if checkpoint_files(dest / 'work') != before:
             raise ValueError('导演审查改动了制作文件，审查结果无效')
         path = dest / 'work/director-review.json'
@@ -528,7 +528,7 @@ class Production:
             before = files(dest / 'work' / 'site')
             request = {k: v for k, v in self.brief.items() if k not in ('sources', 'narrationAssets', 'visualPackage')}
             request['plan'] = {'chapters': [{'title': c['title']} for c in self.brief['plan']['chapters'][:self.data['totalChapters']]]}
-            self.agent(dest, request, 'Assemble cover and contents/navigation ONLY for the completed chapters. Preserve all chapter HTML, scripts, audio, images and shared engine files byte-identical. Update books/<slug>/chapters.md and final credits. Do not author new scenes, audio or animation. No browser tools.', 240)
+            self.agent(dest, request, 'Assemble cover and contents/navigation ONLY for the completed chapters. Preserve all chapter HTML, scripts, audio, images and shared engine files byte-identical. Update books/<slug>/chapters.md and final credits. Do not author new scenes, audio or animation. No browser tools.')
             after = files(dest / 'work' / 'site')
             for name in set(before) | set(after):
                 parts = Path(name).parts
