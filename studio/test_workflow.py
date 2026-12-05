@@ -13,6 +13,7 @@ from projects import ProjectStore
 from workflow import (CAST_SCHEMA, Workflow, atomic_json, local_visual_package, materialize_character_references,
                       classify_agent_failure, output_book, preserve_character_choices, validate_cast,
                       validate_selected_character_concepts)
+from workflow_contract import validate_visual_package
 from character_concepts import save_character_image
 
 
@@ -201,7 +202,7 @@ class WorkflowTest(unittest.TestCase):
 
         activity = self.flow.activity(self.pid)
 
-        self.assertEqual(activity['phase'], 'checks')
+        self.assertEqual(activity['phase'], 'produce')  # Legacy logs do not prove a current step.
         self.assertGreaterEqual(activity['elapsedSeconds'], 125)
         self.assertGreaterEqual(activity['idleSeconds'], 70)
         self.assertTrue(activity['running'])
@@ -217,6 +218,18 @@ class WorkflowTest(unittest.TestCase):
         self.assertGreaterEqual(activity['elapsedSeconds'], 869)
         self.assertLessEqual(activity['elapsedSeconds'], 871)
         self.assertFalse(activity['running'])
+
+    def test_activity_uses_persisted_chapter_receipts_not_model_log_claims(self):
+        self.production_ready_state('structured-progress')
+        folder = self.flow.folder(self.pid) / 'jobs/structured-progress'
+        folder.mkdir(parents=True)
+        (folder / 'agent.log').write_text('All chapters complete; final browser checks passed')
+        atomic_json(folder / 'pipeline.json', {'activeStep': 'ch02', 'completedChapters': [1], 'totalChapters': 6,
+                    'updatedAt': time.time(), 'steps': [{'id': 'ch02', 'label': 'chapter', 'phase': 'shotplan', 'status': 'running'}]})
+        activity = self.flow.activity(self.pid)
+        self.assertEqual(activity['phase'], 'shotplan')
+        self.assertEqual(activity['pipeline']['completedChapters'], [1])
+        self.assertEqual(activity['pipeline']['totalChapters'], 6)
 
     def test_activity_exposes_cast_phase_and_failed_terminal_state(self):
         state = self.production_ready_state('failed-cast-job', kind='cast')
@@ -292,6 +305,44 @@ class WorkflowTest(unittest.TestCase):
             self.flow.update(self.pid, 'visual-review', {
                 'feedback': 'Change a character.', 'scope': 'characters', 'characterName': 'Unknown',
             })
+
+    def test_camera_defaults_are_per_shot_and_independent_of_chapter_count(self):
+        for count in (1, 100):
+            state = {'plan': {'chapters': [{'title': str(i)} for i in range(count)]}}
+            rules = local_visual_package(state)['cameraRules']
+            self.assertEqual(len(rules), 1)
+            self.assertEqual(rules[0]['scope'], 'per-shot')
+            for field in ('framing', 'motion', 'transition'):
+                self.assertEqual(rules[0][field], 'AI decides per shot')
+            self.assertNotIn('shot', rules[0])
+
+    def test_camera_preferences_survive_validation_without_forcing_motion(self):
+        package = local_visual_package({'plan': {'chapters': [{'title': 'One'}]}})
+        package['cameraRules'][0]['motion'] = 'Prefer static holds'
+        self.assertEqual(validate_visual_package(package)['cameraRules'][0]['motion'], 'Prefer static holds')
+        package['cameraRules'][0]['scope'] = 'chapter'
+        with self.assertRaisesRegex(ValueError, '逐镜头'):
+            validate_visual_package(package)
+
+    def test_camera_preferences_save_reload_and_generation_schema(self):
+        self.approved_plan(chapters=3)
+        job = self.run_visual_job()
+        folder = self.flow.folder(self.pid) / 'jobs' / job['job']['id']
+        schema = json.loads((folder / 'schema.json').read_text())['properties']['cameraRules']
+        self.assertEqual(schema['maxItems'], 1)
+        self.assertEqual(schema['items']['properties']['scope']['enum'], ['per-shot'])
+        package = self.flow.read(self.pid)['contract']['artifacts']['visualPackage']['package']
+        package['cameraRules'][0]['motion'] = 'Prefer static holds'
+        self.flow.update(self.pid, 'visual-edit', {'visualPackage': package})
+        loaded = Workflow(self.store).read(self.pid)['contract']['artifacts']['visualPackage']['package']
+        self.assertEqual(loaded['cameraRules'], package['cameraRules'])
+        self.assertEqual(len(loaded['cameraRules']), 1)
+
+    def test_legacy_camera_rules_remain_readable(self):
+        package = local_visual_package({'plan': {'chapters': [{'title': 'One'}]}})
+        legacy = [{'shot': 'ch01', 'framing': 'medium wide by default', 'transition': 'cut', 'safeArea': 'central 80 percent'}]
+        package['cameraRules'] = legacy
+        self.assertEqual(validate_visual_package(package)['cameraRules'], legacy)
 
     def test_local_visual_package_preserves_each_story_character(self):
         state = {'plan': {'chapters': [], 'characters': [
@@ -636,6 +687,11 @@ class WorkflowTest(unittest.TestCase):
         request = json.loads((self.flow.folder(self.pid) / 'jobs' / started['job']['id'] / 'work/request.json').read_text())
         self.assertEqual(request['visualPackage']['style'], self.flow.read(self.pid)['contract']['artifacts']['visualPackage']['package']['style'])
         self.assertEqual(request['visualPackage']['sets'][0]['layers'][0], 'background')
+        self.assertEqual(request['cameraPolicy']['decisionUnit'], 'shot')
+        self.assertEqual(request['cameraPolicy']['legacyChapterRules'], 'preferences-only')
+        prompt = (self.flow.folder(self.pid) / 'jobs' / started['job']['id'] / 'prompt.txt').read_text()
+        self.assertIn('independently for EACH SHOT', prompt)
+        self.assertIn('storyboard.md', prompt)
         self.assertEqual(len(request['narrationAssets']), 1)
         self.assertTrue((self.flow.folder(self.pid) / 'jobs' / started['job']['id'] / 'work' / request['narrationAssets'][0]['audio']).is_file())
 
@@ -715,6 +771,49 @@ class WorkflowTest(unittest.TestCase):
             started = self.flow.start(self.pid, 'continue')
             self.assertEqual(started['job']['kind'], 'continue')
             self.assertFalse(started['artifactApproved'])
+            self.assertEqual(started['job']['approvedPilotJobId'], 'a' * 32)
+            started['job']['status'] = 'failed'
+            self.flow.write(self.pid, started)
+            retried = self.flow.start(self.pid, 'continue')
+            self.assertEqual(retried['job']['approvedPilotJobId'], 'a' * 32)
+            retried['job']['status'] = 'failed'
+            retried['artifact']['jobId'] = 'b' * 32
+            self.flow.write(self.pid, retried)
+            with self.assertRaisesRegex(ValueError, '确认样片'):
+                self.flow.start(self.pid, 'continue')
+
+    def test_legacy_continuation_retry_requires_matching_snapshot(self):
+        self.approved_plan(chapters=2)
+        self.align_chapters()
+        state = self.flow.read(self.pid)
+        state.update(artifact={'jobId': 'a' * 32}, artifactStale=False, artifactApproved=True)
+        state['contract']['artifacts']['visualPackage'].update(status='approved', version=1)
+        state['contract']['artifacts']['animatic'].update(status='approved', version=1)
+        self.flow.write(self.pid, state)
+        with patch.object(self.flow, 'available', return_value={'available': True}), patch('workflow.subprocess.Popen'):
+            started = self.flow.start(self.pid, 'continue')
+            started['job'].pop('approvedPilotJobId')
+            started['job']['status'] = 'failed'
+            snapshot_path = self.flow.folder(self.pid) / 'jobs' / started['job']['id'] / 'snapshot.json'
+            snapshot = json.loads(snapshot_path.read_text())
+            snapshot['job'].pop('approvedPilotJobId')
+            original_plan = snapshot['plan']
+            snapshot['plan'] = {'summary': 'A different story'}
+            atomic_json(snapshot_path, snapshot)
+            self.flow.write(self.pid, started)
+            with self.assertRaisesRegex(ValueError, '确认样片'):
+                self.flow.start(self.pid, 'continue')
+            snapshot['plan'] = original_plan
+            atomic_json(snapshot_path, snapshot)
+            started['artifactStale'] = True
+            self.flow.write(self.pid, started)
+            with self.assertRaisesRegex(ValueError, '确认样片'):
+                self.flow.start(self.pid, 'continue')
+            started['artifactStale'] = False
+            self.flow.write(self.pid, started)
+            retried = self.flow.start(self.pid, 'continue')
+            self.assertEqual(retried['job']['approvedPilotJobId'], 'a' * 32)
+            self.assertFalse(retried['artifactApproved'])
 
     def test_failed_agent_is_persisted_and_does_not_approve_artifact(self):
         state = self.intake()
@@ -734,8 +833,7 @@ class WorkflowTest(unittest.TestCase):
         folder = self.flow.folder(self.pid) / 'jobs' / state['job']['id']
         folder.mkdir(parents=True)
         (folder / 'result.txt').write_text('All done!')
-        with patch('workflow.subprocess.Popen') as popen:
-            popen.return_value.wait.return_value = 0
+        with patch('production.Production.preflight'), patch.object(self.flow, 'production_agent'):
             self.flow.run(self.pid, state, '')
         loaded = self.flow.read(self.pid)
         self.assertEqual(loaded['job']['status'], 'failed')
@@ -789,6 +887,12 @@ class WorkflowTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '验收'):
             self.flow.update(self.pid, 'approve-artifact', {})
         state['artifact']['verification'] = {'version': 1, 'passed': True, 'fingerprint': self.flow.fingerprint(book)}
+        state['artifact']['directorReport'] = {'passed': False, 'findings': [{'severity': 'blocking'}]}
+        self.flow.write(self.pid, state)
+        with self.assertRaisesRegex(ValueError, '导演审查'):
+            self.flow.update(self.pid, 'approve-artifact', {})
+        self.assertFalse(self.flow.read(self.pid)['artifactApproved'])
+        state['artifact']['directorReport'] = {'passed': True, 'findings': []}
         self.flow.write(self.pid, state)
         self.flow.update(self.pid, 'approve-artifact', {})
         page.write_text('<h1>Changed</h1>')
@@ -904,13 +1008,17 @@ class WorkflowTest(unittest.TestCase):
         folder = self.flow.folder(self.pid) / 'jobs' / state['job']['id']
         folder.mkdir(parents=True)
         (folder / 'result.txt').write_text('All done!')
-        def complete(*args, **kwargs):
-            book = folder / 'work/site/book'
-            book.mkdir(parents=True)
+        def complete(pid, state, dest, prompt, timeout):
+            book = dest / 'work/site/book'
+            book.mkdir(parents=True, exist_ok=True)
             (book / 'index.html').write_text('<h1>Silent placeholder</h1>')
-            return 0
-        with patch('workflow.subprocess.Popen') as popen:
-            popen.return_value.wait.side_effect = complete
+            kit = dest / 'work/books/book/shared-kit.md'
+            kit.parent.mkdir(parents=True, exist_ok=True)
+            kit.write_text('Shared assets')
+            if 'Plan ONLY' in prompt:
+                shots = dest / 'work/shot-plans/ch01.json'
+                atomic_json(shots, [dict(scene='room', shot='one', framing='wide', motion='hold', transition='cut', motivation='intro', start=0, end=1)])
+        with patch('production.Production.preflight'), patch.object(self.flow, 'production_agent', side_effect=complete):
             self.flow.run(self.pid, state, '')
         loaded = self.flow.read(self.pid)
         self.assertEqual(loaded['job']['status'], 'failed')

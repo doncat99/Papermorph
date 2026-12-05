@@ -1,0 +1,186 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from production import Production, checkpoint_files, protected
+
+
+class ProductionTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.flow = Mock()
+        self.flow.read.return_value = {'job': {'id': 'one', 'status': 'running'}}
+        self.state = {'job': {'id': 'one'}}
+        self.pipeline = self.make('one')
+
+    def make(self, name, resume=None):
+        folder = self.root / name
+        (folder / 'work/site/book').mkdir(parents=True)
+        (folder / 'work/site/book/index.html').write_text('cover')
+        state = {'job': {'id': name}}
+        if resume:
+            state['job']['resumeJobId'] = resume
+        return Production(self.flow, 'project', state, folder, {}, '')
+
+    def action(self, dest):
+        page = dest / 'work/site/book/ch01/index.html'
+        page.parent.mkdir(parents=True)
+        page.write_text('accepted')
+
+    def test_failure_never_promotes_candidate_and_success_receipt_survives_new_instance(self):
+        def broken(dest):
+            self.action(dest)
+            raise ValueError('browser rejected')
+        with self.assertRaisesRegex(ValueError, 'browser rejected'):
+            self.pipeline.step('ch01', 'chapter', {}, broken, chapter=1)
+        self.assertFalse((self.pipeline.work / 'site/book/ch01').exists())
+        saved = json.loads(self.pipeline.path.read_text())
+        self.assertEqual(saved['steps'][0]['status'], 'failed')
+        self.assertEqual(saved['completedChapters'], [])
+
+    def test_retry_reuses_only_matching_receipt_and_output(self):
+        self.pipeline.step('ch01', 'chapter', {'text': 'A'}, self.action, chapter=1)
+        retry = self.make('two', 'one')
+        self.flow.read.return_value['job']['id'] = 'two'
+        action = Mock(side_effect=AssertionError('must reuse'))
+        retry.step('ch01', 'chapter', {'text': 'A'}, action, chapter=1)
+        action.assert_not_called()
+        self.assertEqual(retry.data['steps'][0]['reusedFrom'], 'one')
+        self.assertEqual(retry.data['completedChapters'], [1])
+
+    def test_changed_inputs_or_tampered_checkpoint_are_rebuilt(self):
+        self.pipeline.step('ch01', 'chapter', {'text': 'A'}, self.action)
+        retry = self.make('two', 'one')
+        self.flow.read.return_value['job']['id'] = 'two'
+        action = Mock(side_effect=self.action)
+        retry.step('ch01', 'chapter', {'text': 'B'}, action)
+        action.assert_called_once()
+        (self.root / 'one/steps/ch01/work/site/book/ch01/index.html').write_text('tampered')
+        retry = self.make('three', 'one')
+        self.flow.read.return_value['job']['id'] = 'three'
+        action = Mock(side_effect=self.action)
+        retry.step('ch01', 'chapter', {'text': 'A'}, action)
+        action.assert_called_once()
+
+    def test_cancelled_or_replaced_job_does_not_run(self):
+        self.flow.read.return_value['job']['id'] = 'replacement'
+        action = Mock()
+        with self.assertRaisesRegex(ValueError, '停止'):
+            self.pipeline.step('ch01', 'chapter', {}, action)
+        action.assert_not_called()
+
+    def test_legacy_job_without_receipts_is_not_trusted(self):
+        (self.root / 'legacy').mkdir()
+        retry = self.make('two', 'legacy')
+        self.flow.read.return_value['job']['id'] = 'two'
+        action = Mock(side_effect=self.action)
+        retry.step('ch01', 'chapter', {}, action)
+        action.assert_called_once()
+
+    def test_shared_and_other_chapters_are_protected(self):
+        self.action(self.pipeline.folder)
+        before = protected(self.pipeline.work, 'ch02', 'picture')
+        (self.pipeline.work / 'site/book/ch01/index.html').write_text('corrupt')
+        self.assertNotEqual(before, protected(self.pipeline.work, 'ch02', 'picture'))
+        (self.pipeline.work / 'site/book/ch02').mkdir()
+        before = protected(self.pipeline.work, 'ch02', 'picture')
+        (self.pipeline.work / 'site/book/ch02/index.html').write_text('new chapter')
+        self.assertEqual(before, protected(self.pipeline.work, 'ch02', 'picture'))
+
+    def test_symlink_checkpoint_rejected(self):
+        (self.pipeline.work / 'site/book/leak').symlink_to(self.root)
+        with self.assertRaisesRegex(ValueError, '符号链接'):
+            checkpoint_files(self.pipeline.work)
+
+    def test_preflight_failure_is_saved(self):
+        self.pipeline.brief = {'plan': {'chapters': [{}]}, 'task': 'produce'}
+        self.pipeline.preflight = Mock(side_effect=ValueError('Chromium missing'))
+        with self.assertRaisesRegex(ValueError, 'Chromium missing'):
+            self.pipeline.run()
+        data = json.loads(self.pipeline.path.read_text())
+        self.assertEqual(data['steps'][0]['status'], 'failed')
+        self.assertEqual(data['completedChapters'], [])
+
+    def test_all_tiers_use_scoped_steps_and_retry_completed_chain(self):
+        from workflow_contract import new_contract
+        from workflow import atomic_json
+        for tier in ('lesson', 'picture', 'documentary', 'shorts', 'scroll', 'explore'):
+            with self.subTest(tier=tier):
+                pipeline = self.make(tier)
+                pipeline.state['contract'] = new_contract()
+                pipeline.brief = {'task': 'produce', 'title': 'Book', 'tier': tier, 'language': 'en', 'feedback': '',
+                                  'visualPackage': {'characters': []}, 'plan': {'summary': 'Story', 'characters': [], 'chapters': [dict(title='One', narration='Hello', visual='Room')]},
+                                  'narrationAssets': [dict(chapter=1, audio='narration-input/one.mp3', timing='narration-input/one.json')]}
+                self.flow.read.return_value['job']['id'] = tier
+                audio = pipeline.work / 'narration-input'
+                audio.mkdir()
+                (audio / 'one.mp3').write_bytes(b'audio')
+                atomic_json(audio / 'one.json', {'dur': 1})
+                calls = []
+                def agent(dest, request, instructions, seconds):
+                    calls.append(instructions)
+                    work = dest / 'work'
+                    if instructions.startswith('Prepare ONLY'):
+                        kit = work / 'books/book/shared-kit.md'
+                        kit.parent.mkdir(parents=True)
+                        kit.write_text('kit')
+                    elif instructions.startswith('Plan ONLY'):
+                        self.assertEqual(len(request['plan']['chapters']), 1)
+                        atomic_json(work / 'shot-plans/ch01.json', [dict(scene='room', shot='one', framing='wide', motion='hold', transition='cut', motivation='intro', start=0, end=1)])
+                    elif instructions.startswith('Implement ONLY'):
+                        self.assertEqual(len(request['narrationAssets']), 1)
+                        if tier in ('scroll', 'explore'):
+                            (work / 'site/book/index.html').write_text('single page chapter')
+                        else:
+                            page = work / 'site/book/ch01/index.html'
+                            page.parent.mkdir()
+                            page.write_text('chapter')
+                    elif instructions.startswith('Act as the independent'):
+                        atomic_json(work / 'director-review.json', {'passed': True, 'summary': 'Sampled review', 'findings': []})
+                def check(pid, state, dest, **kwargs):
+                    atomic_json(dest / 'runtime-check.json', {'version': 1, 'passed': True, 'errors': []})
+                    return {'artifact': {'verification': {'fingerprint': 'verified'}, 'report': 'technical'}}
+                pipeline.agent = agent
+                pipeline.preflight = Mock()
+                self.flow.check_artifact.side_effect = check
+                result = pipeline.run()
+                self.assertTrue(result['artifact']['directorReport']['passed'])
+                self.assertEqual([s['id'] for s in pipeline.data['steps']], ['preflight', 'shared-design', 'shared-cast', 'shared-bake', 'shared-validate', 'ch01', 'assembly', 'acceptance', 'director'])
+                self.assertEqual(pipeline.data['completedChapters'], [1])
+                self.assertEqual(len(calls), 5)
+                self.assertEqual(pipeline.data['steps'][5]['validationAttempt'], 1)
+                self.assertTrue(all(s['status'] == 'succeeded' for s in pipeline.data['steps'][1:5]))
+
+    def test_invalid_shot_plan_cannot_modify_outputs_or_complete_chapter(self):
+        self.pipeline.brief = {'tier': 'lesson', 'plan': {'chapters': [dict(title='one')]}, 'narrationAssets': [dict(timing='timing.json')]}
+        self.pipeline.data['steps'] = [{'id': 'ch01'}]
+        dest = self.root / 'invalid'
+        (dest / 'work/site/book').mkdir(parents=True)
+        (dest / 'work/site/book/index.html').write_text('original')
+        def bad_plan(*args):
+            (dest / 'work/site/book/index.html').write_text('changed by planning')
+        self.pipeline.agent = bad_plan
+        with self.assertRaisesRegex(ValueError, '分镜规划步骤修改'):
+            self.pipeline.chapter(1, dest)
+        self.flow.check_artifact.assert_not_called()
+
+    def test_revised_set_sketches_are_explicitly_rebaked(self):
+        sets = self.pipeline.work / 'books/book/art/sets.js'
+        sets.parent.mkdir(parents=True)
+        sets.write_text('window.SETS = {room: () => [], forest: () => []};')
+        self.pipeline.brief = {'task': 'revise'}
+        import subprocess
+        native_run = subprocess.run
+        commands = []
+        def run(command, **kwargs):
+            if command[0] == 'node':
+                return native_run(command, **kwargs)
+            commands.append(command)
+            return subprocess.CompletedProcess(command, 0, '', '')
+        with patch('production.subprocess.run', side_effect=run):
+            self.pipeline.bake(self.pipeline.folder, {sets.relative_to(self.pipeline.work): b'old sketches'})
+        self.assertEqual(commands[0][-2:], ['room', 'forest'])

@@ -36,7 +36,7 @@ class StaticBook(SimpleHTTPRequestHandler):
         self.send_error(404)
 
 
-async def check(book, report, tier, language):
+async def check(book, report, tier, language, cast_bindings=None, chapter=None, partial_cast=False):
     evidence = {'version': 1, 'passed': False, 'errors': [], 'pages': [], 'beats': [], 'timelines': []}
     report.parent.mkdir(parents=True, exist_ok=True)
     httpd = ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(StaticBook, directory=str(book)))
@@ -44,6 +44,8 @@ async def check(book, report, tier, language):
     thread.start()
     base = f'http://127.0.0.1:{httpd.server_port}/'
     errors = evidence['errors']
+    cast_bindings = cast_bindings or {}
+    cast_samples = {rig: {} for rig in cast_bindings}
     try:
         async with async_playwright() as pw:
             browser = await pw.chromium.launch(args=['--autoplay-policy=no-user-gesture-required'])
@@ -82,6 +84,10 @@ async def check(book, report, tier, language):
                 evidence['pages'].append({'path': relative, 'width': viewport['width']})
 
             pages = sorted(book.rglob('*.html'))
+            if chapter and tier not in ('scroll', 'explore'):
+                pages = [book / chapter / 'index.html']
+                if not pages[0].is_file():
+                    raise ValueError('Missing chapter: ' + chapter)
             if not pages:
                 raise ValueError('No HTML pages')
             if tier not in ('scroll', 'explore') and not any(re.fullmatch(r'ch\d+/index.html', p.relative_to(book).as_posix()) for p in pages):
@@ -111,10 +117,28 @@ async def check(book, report, tier, language):
                             audio_path = path.parent / 'audio' / language / (beat['id'] + '.mp3')
                             if not audio_path.is_file():
                                 errors.append('Missing narration clip: ' + relative + ':' + beat['id'])
-                        for fraction in (0, .5, .98):
+                        for fraction in ((0, .13, .37, .61, .83, .98) if cast_bindings else (0, .5, .98)):
                             await page.evaluate('i=>seek(i,false)', i)
                             await page.evaluate('f=>{P.t=Math.max(0,P.end*f);evalTo(P.t)}', fraction)
                             await page.wait_for_timeout(100)
+                            if fraction in (0, .5, .98, .37):
+                                stage_frame = page.locator('#stage')
+                                if await stage_frame.count() and await stage_frame.is_visible():
+                                    frame_name = f'{path.parent.name}-beat-{i + 1:03d}-{int(fraction * 100):02d}.png'
+                                    await stage_frame.screenshot(path=str(report.parent / frame_name))
+                            if cast_bindings:
+                                samples = await page.evaluate('''() => [...document.querySelectorAll('#stage image')].flatMap(el => {
+                                  const box = el.getBoundingClientRect();
+                                  if(box.width < 8 || box.height < 8 || box.right < 0 || box.bottom < 0 || box.left > innerWidth || box.top > innerHeight) return [];
+                                  for(let p=el;p;p=p.parentElement){const s=getComputedStyle(p);if(s.display==='none'||s.visibility==='hidden'||Number(s.opacity)<.1)return [];}
+                                  const url=new URL(el.getAttribute('href') || el.getAttributeNS('http://www.w3.org/1999/xlink','href'),location.href);
+                                  return [{file:decodeURIComponent(url.pathname),transform:el.parentElement.getAttribute('transform')||''}];
+                                })''')
+                                for rig, binding in cast_bindings.items():
+                                    for sample in samples:
+                                        for filename in binding['files']:
+                                            if sample['file'].endswith('/img/cut/' + filename):
+                                                cast_samples[rig].setdefault(filename, set()).add(sample['transform'])
                         if not timing.get('silent'):
                             await page.evaluate('i=>seek(i,false)', i)
                             try:
@@ -176,6 +200,16 @@ async def check(book, report, tier, language):
                 await page.screenshot(path=str(report.parent / (relative.replace('/', '-') + '-mobile.png')))
             await context.close()
             await browser.close()
+        evidence['cast'] = {}
+        for rig, binding in cast_bindings.items():
+            samples = cast_samples[rig]
+            visible = all(filename in samples for filename in binding['files'])
+            animated = any(len(states) > 1 for filename, states in samples.items() if not filename.endswith('-body.png'))
+            evidence['cast'][rig] = {'visibleParts': list(samples), 'articulated': animated, 'concept': binding['concept']}
+            if (not (chapter or partial_cast) or samples) and (not visible or not animated):
+                errors.append('Selected cast must visibly use articulated artwork: ' + binding['name'] + ' (' + rig + ')')
+        if partial_cast and cast_bindings and not any(cast_samples.values()):
+            errors.append('Pilot does not visibly use selected character artwork')
         evidence['passed'] = not errors
     except Exception as exc:
         errors.append(str(exc))
@@ -193,7 +227,11 @@ if __name__ == '__main__':
     parser.add_argument('--report', type=Path, required=True)
     parser.add_argument('--tier', required=True)
     parser.add_argument('--language', required=True)
+    parser.add_argument('--cast-bindings', type=Path)
+    parser.add_argument('--partial-cast', action='store_true', help='Pilot scope: require selected artwork for cast actually present; complete books require every cast')
+    parser.add_argument('--chapter', choices=[f'ch{i:02d}' for i in range(1, 101)])
     args = parser.parse_args()
-    result = asyncio.run(check(args.book.resolve(), args.report, args.tier, args.language))
+    bindings = json.loads(args.cast_bindings.read_text()) if args.cast_bindings else None
+    result = asyncio.run(check(args.book.resolve(), args.report, args.tier, args.language, bindings, args.chapter, args.partial_cast))
     print(json.dumps(result, ensure_ascii=False))
     raise SystemExit(0 if result['passed'] else 1)

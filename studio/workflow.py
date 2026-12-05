@@ -18,6 +18,7 @@ from pathlib import Path
 
 from workflow_contract import migrate, set_artifact, set_stage, validate_visual_package
 from character_concepts import concept_path, generate_character_concepts
+from cast_assets import validate as validate_cast_assets
 
 ROOT = Path(__file__).resolve().parent.parent
 SKILL = ROOT / '.claude/skills/papermorph'
@@ -179,10 +180,12 @@ def local_visual_package(state, feedback=''):
         'props': [
             {'name': 'Story props', 'rule': 'Only use props required by the approved chapter visual description; preserve position and handedness between adjacent shots.'}
         ],
-        'cameraRules': [
-            {'shot': f'ch{index + 1:02d}', 'framing': 'medium wide by default', 'transition': 'cut only on a narration beat', 'safeArea': 'keep faces, captions, and key props inside the central 80 percent'}
-            for index, _ in enumerate(chapters)
-        ],
+        'cameraRules': [{
+            'name': 'Whole-book camera direction', 'scope': 'per-shot',
+            'framing': 'AI decides per shot', 'motion': 'AI decides per shot',
+            'transition': 'AI decides per shot',
+            'safeArea': 'Keep faces, captions and key props inside the central 80 percent'
+        }],
         'sound': 'Narration leads the mix. Align every scene to verified word timings; keep music and effects below narration and never mask subtitle timing.'
     }
 
@@ -249,6 +252,8 @@ def materialize_character_references(package, project_dir, work_dir):
         reference_path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source_image, reference_path)
         character['imageReference'] = reference_name
+        character['castAssetId'] = f'cast-{index:02d}'
+        character['animationRenderer'] = 'cutPuppet'
     return package
 
 
@@ -709,6 +714,8 @@ class Workflow:
                 if not state.get('artifact') or state.get('artifactStale') or not state.get('planApproved') or state.get('job', {}).get('status') != 'succeeded':
                     raise ValueError('请先完成当前方案的制作并审阅')
                 self.require_verified(pid, state)
+                if (state.get('artifact') or {}).get('directorReport', {}).get('passed') is False:
+                    raise ValueError('导演审查发现需要修订的问题，请先按审查意见修订成片')
                 state['artifactApproved'] = True
                 state = set_artifact(state, 'directorReview', 'approved', version=max(1, state['contract']['artifacts']['directorReview'].get('version', 0)))
                 state['contract']['stage'] = 'delivery'
@@ -793,7 +800,27 @@ class Workflow:
                     raise ValueError('旧成品已失效，请重新制作')
             if kind == 'revise' and (not state.get('artifact') or not isinstance(feedback, str) or not feedback.strip() or len(feedback) > 5000):
                 raise ValueError('请先生成样片并填写修改意见（最多 5000 字）')
-            if kind == 'continue' and (not state.get('artifactApproved') or state.get('artifactStale') or state.get('artifact', {}).get('scope') == 'complete' or len(state.get('plan', {}).get('chapters', [])) < 2):
+            previous_job = state.get('job') or {}
+            pilot_id = (state.get('artifact') or {}).get('jobId')
+            # Older continuation jobs cleared approval before writing their snapshot.
+            # Their successful admission proves approval only for that exact snapshot.
+            if (kind == 'continue' and previous_job.get('kind') == 'continue'
+                    and previous_job.get('status') in ('failed', 'interrupted', 'cancelled')
+                    and not previous_job.get('approvedPilotJobId') and pilot_id):
+                snapshot_path = self.folder(pid) / 'jobs' / previous_job.get('id', '') / 'snapshot.json'
+                try:
+                    snapshot = json.loads(snapshot_path.read_text())
+                except (OSError, ValueError):
+                    snapshot = {}
+                if ((snapshot.get('artifact') or {}).get('jobId') == pilot_id
+                        and snapshot.get('job', {}).get('kind') == 'continue'
+                        and snapshot.get('job', {}).get('id') == previous_job.get('id')
+                        and all(snapshot.get(k) == state.get(k) for k in ('plan', 'intake', 'sources'))):
+                    previous_job['approvedPilotJobId'] = pilot_id
+            retrying_continuation = (previous_job.get('kind') == 'continue'
+                                     and previous_job.get('status') in ('failed', 'interrupted', 'cancelled')
+                                     and previous_job.get('approvedPilotJobId') == pilot_id and bool(pilot_id))
+            if kind == 'continue' and (not (state.get('artifactApproved') or retrying_continuation) or state.get('artifactStale') or state.get('artifact', {}).get('scope') == 'complete' or len(state.get('plan', {}).get('chapters', [])) < 2):
                 raise ValueError('请先确认样片，并在方案中安排后续章节')
             if kind in ('produce', 'revise', 'continue') and state['contract']['artifacts']['visualPackage'].get('status') != 'approved':
                 raise ValueError('请先生成并确认视觉包')
@@ -806,6 +833,10 @@ class Workflow:
                 raise ValueError('每章旁白都必须有匹配的音频和逐词时间')
             job_id = uuid.uuid4().hex
             state['job'] = {'id': job_id, 'kind': kind, 'status': 'running', 'started': time.time(), 'error': '', 'feedback': feedback, 'feedbackImages': [{'name': image['name'], 'size': image['size']} for image in clean_images]}
+            if kind in ('produce', 'revise', 'continue') and previous_job.get('kind') == kind and previous_job.get('status') in ('failed', 'interrupted', 'cancelled'):
+                state['job']['resumeJobId'] = previous_job['id']
+            if kind == 'continue':
+                state['job']['approvedPilotJobId'] = pilot_id
             if return_stage:
                 state['job']['returnStage'] = return_stage
             state['artifactApproved'] = False
@@ -877,6 +908,11 @@ class Workflow:
         verification = artifact.get('verification') or {}
         if verification.get('version') != 1 or not verification.get('passed') or verification.get('fingerprint') != self.fingerprint(self.artifact(pid)):
             raise ValueError('成品未通过当前宿主验收，或验收后文件已变化，请重新验收')
+        package = state.get('contract', {}).get('artifacts', {}).get('visualPackage', {}).get('package') or {}
+        if any(c.get('selectedConcept') for c in package.get('characters', [])):
+            if verification.get('castBindingVersion') != 1:
+                raise ValueError('该成片尚未核验角色造型一致性，请重新制作或修订后验收')
+            validate_cast_assets(self.artifact(pid), package, self.folder(pid))
         return self.artifact(pid)
 
     def log(self, pid):
@@ -885,6 +921,13 @@ class Workflow:
         if not job.get('id'):
             return ''
         path = self.folder(pid) / 'jobs' / job['id'] / 'agent.log'
+        try:
+            pipeline = json.loads((path.parent / 'pipeline.json').read_text())
+            active = path.parent / 'steps' / pipeline['activeStep'] / 'agent.log'
+            if active.is_file():
+                path = active
+        except (OSError, ValueError, KeyError):
+            pass
         if not path.is_file():
             return ''
         with path.open('rb') as f:
@@ -901,23 +944,27 @@ class Workflow:
             last_activity = path.stat().st_mtime
         except OSError:
             last_activity = job.get('started')
-        log = self.log(pid)
-        if job.get('kind') == 'produce' or job.get('kind') in ('revise', 'continue'):
-            if 'runtime_check.py' in log or 'runtime-check.json' in log:
-                phase = 'browser'
-            elif 'lint.py' in log or '0 errors, 0 warnings' in log:
-                phase = 'checks'
-            elif 'static-render' in log or 'finish-art.py' in log or 'bake_sets.py' in log:
-                phase = 'visuals'
-            else:
-                phase = 'authoring'
-        else:
-            phase = job.get('kind') or 'working'
+        pipeline = None
+        try:
+            pipeline = json.loads((path.parent / 'pipeline.json').read_text())
+        except (OSError, ValueError):
+            pass
+        phase = job.get('kind') or 'working'
+        if pipeline:
+            active = next((step for step in reversed(pipeline.get('steps', [])) if step['id'] == pipeline.get('activeStep')), {})
+            phase = active.get('phase', active.get('label', phase))
+            # A host heartbeat indicates liveness, not creative progress.
+            active_log = path.parent / 'steps' / pipeline.get('activeStep', '') / 'agent.log'
+            try:
+                last_activity = active_log.stat().st_mtime
+            except OSError:
+                last_activity = max(last_activity or 0, pipeline.get('updatedAt', 0))
         started = job.get('started')
         finished = job.get('finished')
         elapsed_end = finished if job.get('status') in ('succeeded', 'failed', 'cancelled') and finished else now
         return {
             'phase': phase,
+            'pipeline': pipeline,
             'startedAt': started,
             'lastActivityAt': last_activity,
             'finishedAt': finished,
@@ -935,11 +982,15 @@ class Workflow:
             raise ValueError('成品目录无效')
         return self.folder(pid) / 'jobs' / state['artifact']['jobId'] / 'work' / 'site' / slug
 
-    def check_artifact(self, pid, state, folder):
+    def check_artifact(self, pid, state, folder, chapter=None, progress=None):
         work = folder / 'work'
         job = state['job']
         book = output_book(work)
-        if (job.get('sourceKind') if job['kind'] == 'verify' else job['kind']) == 'continue' and state['intake']['tier'] not in ('scroll', 'explore'):
+        package = state.get('contract', {}).get('artifacts', {}).get('visualPackage', {}).get('package') or {}
+        cast_bindings = validate_cast_assets(book, package, self.folder(pid))
+        cast_evidence = folder / 'cast-bindings.json'
+        atomic_json(cast_evidence, cast_bindings)
+        if not chapter and (job.get('sourceKind') if job['kind'] == 'verify' else job['kind']) == 'continue' and state['intake']['tier'] not in ('scroll', 'explore'):
             missing = [f'ch{i+1:02d}/index.html' for i in range(len(state['plan']['chapters'])) if not (book / f'ch{i+1:02d}/index.html').is_file()]
             if missing:
                 raise ValueError('后续章节尚未完成: ' + ', '.join(missing))
@@ -950,6 +1001,8 @@ class Workflow:
             probe = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nokey=1:noprint_wrappers=1', str(audio)], capture_output=True, text=True, timeout=30)
             if probe.returncode or float(probe.stdout.strip() or '0') <= 0:
                 raise ValueError('旁白音频无效: ' + audio.name)
+        if progress:
+            progress('checks')
         # The host independently verifies output, including books using a native title slug.
         if state['intake']['tier'] in ('scroll', 'explore'):
             import importlib.util
@@ -962,14 +1015,23 @@ class Workflow:
             lint.lint_style(work / 'books' / book.name, findings)
             check = subprocess.CompletedProcess([], int(any(x[0] == 'E' for x in findings)), json.dumps(findings, ensure_ascii=False), '')
         else:
-            check = subprocess.run([sys.executable, str(SKILL / 'scripts/lint.py'), str(book), '--content', str(work / 'content' / book.name), '--brief', str(work / 'books' / book.name)], capture_output=True, text=True, timeout=120)
+            check = subprocess.run([sys.executable, str(SKILL / 'scripts/lint.py'), str(book), *([chapter] if chapter else []), '--content', str(work / 'content' / book.name), '--brief', str(work / 'books' / book.name)], capture_output=True, text=True, timeout=120)
         (folder / 'checks.txt').write_text(check.stdout + check.stderr, encoding='utf-8')
         if check.returncode:
-            raise ValueError('生成结果未通过 Papermorph 静态检查，请查看检查记录并重试。')
+            raise ValueError('生成结果未通过 Papermorph 静态检查: ' + (check.stdout + check.stderr)[-2000:])
+        if progress:
+            progress('browser')
         before = self.fingerprint(book)
         report = folder / 'runtime-check.json'
         report.unlink(missing_ok=True)
         command = ['uv', 'run', '--with', 'playwright==1.58.0', 'python', str(ROOT / 'studio/runtime_check.py'), '--book', str(book), '--report', str(report), '--tier', state['intake']['tier'], '--language', state['intake']['language']]
+        if cast_bindings:
+            command += ['--cast-bindings', str(cast_evidence)]
+        if chapter:
+            command += ['--chapter', chapter]
+        effective = job.get('sourceKind') if job['kind'] == 'verify' else job['kind']
+        if not chapter and (effective == 'produce' or (effective == 'revise' and (state.get('artifact') or {}).get('scope') != 'complete')):
+            command += ['--partial-cast']
         try:
             browser = subprocess.run(command, capture_output=True, text=True, timeout=300)
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -984,7 +1046,62 @@ class Workflow:
             raise ValueError('验收期间成品文件变化，请重新验收')
         effective_kind = job.get('sourceKind') if job['kind'] == 'verify' else job['kind']
         scope = 'complete' if effective_kind == 'continue' else (state.get('artifact') or {}).get('scope', 'pilot') if effective_kind == 'revise' else 'pilot'
-        return {'artifact': {'jobId': job.get('sourceJobId', job['id']), 'slug': book.name, 'scope': scope, 'report': (folder / 'result.txt').read_text(encoding='utf-8'), 'checks': check.stdout + check.stderr, 'url': f'/generated/{pid}/', 'verification': {'version': 1, 'passed': True, 'fingerprint': after, 'evidence': str(report)}}, 'artifactApproved': False, 'artifactStale': False}
+        return {'artifact': {'jobId': job.get('sourceJobId', job['id']), 'slug': book.name, 'scope': scope, 'report': (folder / 'result.txt').read_text(encoding='utf-8') if (folder / 'result.txt').is_file() else '', 'checks': check.stdout + check.stderr, 'url': f'/generated/{pid}/', 'verification': {'version': 1, 'passed': True, 'castBindingVersion': 1, 'fingerprint': after, 'evidence': str(report)}}, 'artifactApproved': False, 'artifactStale': False}
+
+    def production_agent(self, pid, state, folder, prompt, timeout):
+        """One bounded model step; retry transport failures, never the entire book."""
+        job = state['job']
+        cache = self.store.root / '.runtime'
+        cache.mkdir(exist_ok=True)
+        command = [CODEX, 'exec', '--ephemeral', '--skip-git-repo-check', '--sandbox', 'workspace-write',
+                   '-c', 'sandbox_workspace_write.network_access=true', '--add-dir', str(cache),
+                   '--color', 'never', '-C', str(folder / 'work'), '-o', str(folder / 'result.txt')]
+        (folder / 'prompt.txt').write_text(prompt, encoding='utf-8')
+        process = None
+        try:
+            for attempt in range(2):
+                deadline = time.monotonic() + timeout
+                with (folder / 'agent.log').open('a', encoding='utf-8') as log:
+                    if attempt:
+                        log.write('上游服务暂时失败，自动重试当前步骤（1/1）\n')
+                        log.flush()
+                    with self.lock:
+                        current = self.read(pid)['job']
+                        if current['id'] != job['id'] or current['status'] != 'running':
+                            raise ValueError('任务已停止')
+                        process = subprocess.Popen(command + [prompt], stdin=subprocess.DEVNULL, stdout=log,
+                            stderr=subprocess.STDOUT, start_new_session=True,
+                            env={**os.environ, 'UV_CACHE_DIR': str(cache / 'uv'), 'HF_HOME': str(cache / 'huggingface')})
+                        self.processes[pid] = process
+                        atomic_json(folder / 'execution.json', {'pid': process.pid, 'startedAt': time.time(), 'attempt': attempt + 1, 'timeoutSeconds': timeout})
+                    while process.poll() is None:
+                        current = self.read(pid)['job']
+                        if current['id'] != job['id'] or current['status'] != 'running' or time.monotonic() >= deadline:
+                            os.killpg(process.pid, signal.SIGTERM)
+                            try:
+                                process.wait(timeout=10)
+                            except subprocess.TimeoutExpired:
+                                os.killpg(process.pid, signal.SIGKILL)
+                                process.wait()
+                            if current['status'] != 'running' or current['id'] != job['id']:
+                                raise ValueError('制作已停止，已验收章节保留')
+                            job['failureCode'] = 'step_timeout'
+                            raise ValueError(f'当前制作步骤超过 {timeout // 60} 分钟执行上限，已停止；重试将复用已验收章节。')
+                        time.sleep(1)
+                    code = process.wait()
+                text = (folder / 'agent.log').read_text(encoding='utf-8', errors='replace')
+                with (folder.parent.parent / 'agent.log').open('a', encoding='utf-8') as combined:
+                    combined.write('\n--- ' + folder.name + ' ---\n' + text[-18000:])
+                if not code:
+                    return
+                if attempt == 0 and re.search(r'"type"\s*:\s*"upstream_error"', text):
+                    continue
+                job['failureCode'], message = classify_agent_failure(text, code)
+                raise ValueError(message)
+        finally:
+            with self.lock:
+                if self.processes.get(pid) is process:
+                    self.processes.pop(pid, None)
 
     def run(self, pid, state, feedback):
         job = state['job']
@@ -1001,6 +1118,14 @@ class Workflow:
                 check_state['job']['kind'] = job['sourceKind']
                 check_state['job']['id'] = job['sourceJobId']
                 updates = self.check_artifact(pid, check_state, source)
+                if (source / 'pipeline.json').is_file():
+                    try:
+                        director = json.loads((source / 'director-review.json').read_text())
+                    except (OSError, ValueError):
+                        raise ValueError('技术复核完成，但导演审查尚未完成；请重试制作，系统会复用已验收断点')
+                    if director.get('artifactFingerprint') != updates['artifact']['verification']['fingerprint']:
+                        raise ValueError('成片已变化，需要重新运行导演审查')
+                    updates['artifact']['directorReport'] = director
                 with self.lock:
                     current = self.read(pid)
                     if current['job']['id'] == job['id'] and current['job']['status'] == 'running':
@@ -1014,6 +1139,8 @@ class Workflow:
                 shutil.copytree(prior, work, dirs_exist_ok=True, symlinks=False)
             shutil.copytree(SKILL, work / '.claude/skills/papermorph', dirs_exist_ok=True)
             shutil.copytree(ROOT / 'engine', work / 'engine', dirs_exist_ok=True)
+            shutil.copyfile(ROOT / 'studio/cast_assets.py', work / 'cast_assets.py')
+            shutil.copyfile(ROOT / 'studio/cast-assets.md', work / 'cast-assets.md')
             for source in state['sources']:
                 dest = work / 'sources' / source['file']
                 dest.parent.mkdir(exist_ok=True)
@@ -1026,6 +1153,7 @@ class Workflow:
             production_visual = copy.deepcopy(visual_artifact.get('package') or {})
             materialize_character_references(production_visual, self.folder(pid), work)
             brief = {'title': title, 'task': job['kind'], **state['intake'], 'sources': state['sources'], 'plan': state.get('plan'), 'visualPackage': production_visual, 'visualRevision': {'scope': visual_artifact.get('reviewScope', 'all'), 'character': visual_artifact.get('reviewCharacter')}, 'feedback': feedback, 'feedbackImages': job.get('feedbackImages', []), 'feedbackImageDirectory': 'revision-feedback/images' if feedback_image_dir.is_dir() else None,
+                     'cameraPolicy': {'decisionUnit': 'shot', 'preferences': 'visualPackage.cameraRules', 'legacyChapterRules': 'preferences-only', 'storyboardFields': ['scene', 'shot', 'framing', 'motion', 'transition', 'motivation', 'timing'], 'safeArea': 'required'},
                      'narrationPolicy': {'sourceRole': 'reference', 'finalRole': 'creative-script', 'timingAuthority': 'generated-audio-and-word-timings', 'allowSourceAudioReuse': False}}
             if job['kind'] in ('produce', 'revise', 'continue'):
                 narration_root = self.folder(pid) / 'narration'
@@ -1067,16 +1195,36 @@ class Workflow:
                     character_schema['properties']['name'] = {'type': 'string', 'enum': [character['name'] for character in expected_characters]}
                 visual_schema = {'type': 'object', 'additionalProperties': False, 'required': ['style', 'characters', 'sets', 'props', 'cameraRules', 'sound'], 'properties': {
                     'style': {'type': 'string'}, 'characters': {'type': 'array', 'items': character_schema, 'minItems': len(expected_characters), 'maxItems': len(expected_characters)}, 'sets': {'type': 'array'},
-                    'props': {'type': 'array'}, 'cameraRules': {'type': 'array'}, 'sound': {'type': 'string'}}}
-                prompt += '''Create a reviewable visual bible grounded in the approved story package. Return one character entry for every named story character, with the exact same name, and no generic or merged character. For each character choose puppetType based on the story: figurePuppet for storybook figures mostly in profile with front/side artwork; kidPuppet for a simple front-facing round-headed figure; beast for a four-legged animal with a walk; bitmap for a cast built from a supplied or image-model illustration; lifted for a figure extracted from the source book's scanned artwork. Do not choose lifted unless supplied source art contains that character. For each character provide identifiable appearance; frontView and sideView turnaround descriptions; palette; costume; and continuity cues. design must be one concise visual direction that can be changed by the user. The user must be able to compare and change each person's appearance and puppet type before approval. Keep the cast project-wide, not repeated per scene. Then define style, set depth/layer order, props and occlusion, camera/framing rules, and sound direction. Return only JSON matching the supplied schema. Do not produce a book or use placeholder content. If regenerating with feedback, preserve unaffected approved decisions. If request.json.visualRevision.scope is characters and visualRevision.character names one character, revise that character only and preserve all other character entries and every non-character decision exactly; if scope is characters without a character name, revise the cast while preserving sets, props, camera rules, style, and sound. For other scopes, change only the requested domain and preserve all unaffected approved decisions.'''
+                    'props': {'type': 'array'}, 'cameraRules': {'type': 'array', 'minItems': 1}, 'sound': {'type': 'string'}}}
+                if visual_artifact.get('reviewScope', 'all') in ('all', 'cameraRules'):
+                    visual_schema['properties']['cameraRules'].update({
+                        'maxItems': 1,
+                        'items': {'type': 'object', 'additionalProperties': False,
+                                  'required': ['name', 'scope', 'framing', 'motion', 'transition', 'safeArea'],
+                                  'properties': {key: ({'type': 'string', 'enum': ['per-shot']} if key == 'scope' else {'type': 'string', 'minLength': 1})
+                                                 for key in ('name', 'scope', 'framing', 'motion', 'transition', 'safeArea')}}
+                    })
+                prompt += '''Create a reviewable visual bible grounded in the approved story package. Return one character entry for every named story character, with the exact same name, and no generic or merged character. For each character choose puppetType based on the story: figurePuppet for storybook figures mostly in profile with front/side artwork; kidPuppet for a simple front-facing round-headed figure; beast for a four-legged animal with a walk; bitmap for a cast built from a supplied or image-model illustration; lifted for a figure extracted from the source book's scanned artwork. Do not choose lifted unless supplied source art contains that character. For each character provide identifiable appearance; frontView and sideView turnaround descriptions; palette; costume; and continuity cues. design must be one concise visual direction that can be changed by the user. The user must be able to compare and change each person's appearance and puppet type before approval. Keep the cast project-wide, not repeated per scene. Then define style, set depth/layer order, props and occlusion, camera direction, and sound direction. cameraRules must contain ONE whole-book policy with name, scope="per-shot", framing="AI decides per shot", motion="AI decides per shot", transition="AI decides per shot", and a concrete safeArea constraint. These are project preferences, never one camera assignment per chapter. During a scoped revision preserve unaffected camera decisions exactly. Return only JSON matching the supplied schema. Do not produce a book or use placeholder content. If regenerating with feedback, preserve unaffected approved decisions. If request.json.visualRevision.scope is characters and visualRevision.character names one character, revise that character only and preserve all other character entries and every non-character decision exactly; if scope is characters without a character name, revise the cast while preserving sets, props, camera rules, style, and sound. For other scopes, change only the requested domain and preserve all unaffected approved decisions.'''
                 atomic_json(folder / 'schema.json', visual_schema)
                 cmd += ['--output-schema', str(folder / 'schema.json')]
             else:
-                prompt += '''Implement the APPROVED plan and the APPROVED visualPackage in request.json: the visual package is a binding continuity contract for every shot, including its layer order, occlusion rules, camera framing, characters, sets, props, and sound direction; do not silently replace or ignore it. For each character, implement the selected puppetType from request.json: figurePuppet is a profile storybook puppet with front/side pieces; kidPuppet is a front-facing round-headed puppet; beast is a four-legged animal with a walk; bitmap uses the selected illustration as the canonical cast art; lifted extracts the character from supplied scanned book art using lift.py. Do not silently substitute another type. For every character with imageReference, open and inspect that exact reference image before drawing. Match the character's face, silhouette, proportions, costume, palette, and accessories across every appearance; the selected image is the canonical model sheet, not optional inspiration. If a reference image conflicts with descriptive text, preserve the selected image identity and report the conflict. For produce, make the first chapter as the pilot; for revise, apply the written feedback and inspect every attached revision image in revision-feedback/images before changing the work. Treat those images as visual evidence of the requested defect: compare composition, occlusion, layer order, scale and safe framing against the current output, and describe the concrete correction in your report. For continue, retain the approved pilot as the style anchor and implement ALL remaining planned chapters, updating cover/contents and chapter status. Use new_book.py <tier> <slug> --root . for scaffolding if absent, then fully replace sample content. Preserve one slug across site/, books/, content/, tools/. Authoring books/<slug>/art/sets.js defines drawing functions; run bake_sets.py so delivered site/<slug>/img/sets/sets.js contains baked layer ARRAYS, never functions. Replace all template titles, descriptions, and image alt text. Maintain the tier template's style.json and chapters.md. Follow tier references for visual and interaction behavior. Reuse supplied images/audio and free licensed assets, record credits. Generate real narration audio and word timings with scripts/tts.py using the requested engine and voice. Never substitute silent preview audio for required narration. Draw and choreograph visuals using engine API (explore uses its own player per its reference). Run lint.py and relevant browser checks; capture review evidence under tools/<slug>. If the OS sandbox denies browser launch, record the limitation after the first denial and finish static verification; do not retry other browsers or use computer-control connectors. Do not claim browser checks if unavailable. End with a short Chinese report listing delivered chapters, files, checks actually run, limitations, and how each attached visual issue was addressed. Do not stop at planning or template scaffolding.'''
+                prompt += '''Implement the APPROVED plan and the APPROVED visualPackage in request.json: the visual package is a binding continuity contract for every shot, including its layer order, occlusion rules, camera safe areas, characters, sets, props, and sound direction; do not silently replace or ignore it. For characters with imageReference, the selected artwork overrides the generic puppetType: read cast-assets.md, create articulated coloured parts from that exact image using cast_assets.py, and animate them with the native cutPuppet. Inspect the extracted head, silhouette, costume and working limbs before choreography. Never redraw a selected character with figurePuppet/kidPuppet/beast, nor place the whole turnaround sheet in the scene. The host reconstructs parts from the project originals and checks that the parts are visible and articulate in playback. For characters without selected artwork, use their chosen puppetType and the native tier reference.  Match the character's face, silhouette, proportions, costume, palette, and accessories across every appearance; the selected image is the canonical model sheet, not optional inspiration. If a reference image conflicts with descriptive text, preserve the selected image identity and report the conflict. For produce, make the first chapter as the pilot; for revise, apply the written feedback and inspect every attached revision image in revision-feedback/images before changing the work. Treat those images as visual evidence of the requested defect: compare composition, occlusion, layer order, scale and safe framing against the current output, and describe the concrete correction in your report. For continue, retain the approved pilot as the style anchor. The host assigns individual chapters; implement only the CURRENT HOST STEP below. Use new_book.py <tier> <slug> --root . for scaffolding if absent, then fully replace sample content. Preserve one slug across site/, books/, content/, tools/. Authoring books/<slug>/art/sets.js defines drawing functions; run bake_sets.py so delivered site/<slug>/img/sets/sets.js contains baked layer ARRAYS, never functions. Replace all template titles, descriptions, and image alt text. Maintain the tier template's style.json and chapters.md. Follow tier references for visual and interaction behavior. Reuse supplied images/audio and free licensed assets, record credits. Generate real narration audio and word timings with scripts/tts.py using the requested engine and voice. Never substitute silent preview audio for required narration. Draw and choreograph visuals using engine API (explore uses its own player per its reference). The host runs scene baking, lint and Chromium acceptance outside the model sandbox. Do not launch browser tools or experiment with browser sandbox permissions; author files only for the current step. End with a short Chinese report listing delivered chapters, files, checks actually run, limitations, and how each attached visual issue was addressed. Do not stop at planning or template scaffolding.'''
                 if job['kind'] in ('revise', 'continue'):
                     slug = state['artifact'].get('slug', 'book')
                     prompt += f'\nExisting output slug is {json.dumps(slug)}. Preserve this slug in site/, books/, content/, tools/ instead of creating another book directory.'
+            if job['kind'] in ('produce', 'revise', 'continue'):
+                prompt += '\nCamera direction: follow request.json.cameraPolicy. Decide framing, camera motion (including a static hold), and transition independently for EACH SHOT, motivated by narrative action, readability and emotion. A chapter can contain multiple shots; never stretch one camera preset across an entire chapter. Non-AI framing/motion/transition choices are preferences, not commands to repeat them in every shot. Legacy chNN entries are chapter preferences only. Safe areas remain mandatory throughout camera movement. Record scene, shot, framing, motion, transition, motivation and timing in books/<slug>/storyboard.md and implement those decisions with the existing tier engine. Keep timing grounded in the final creative script and verified audio; a zoom cannot replace a reverse-angle set.'
             (folder / 'prompt.txt').write_text(prompt, encoding='utf-8')
+            if job['kind'] in ('produce', 'revise', 'continue'):
+                from production import Production
+                updates = Production(self, pid, state, folder, brief, prompt).run()
+                with self.lock:
+                    current = self.read(pid)
+                    if current['job']['id'] == job['id'] and current['job']['status'] == 'running':
+                        current.update(updates)
+                        current['job'].update(status='succeeded', finished=time.time())
+                        self.write(pid, current)
+                return
             deadline = time.monotonic() + 1800
             retry_count = 0
             code = 0
@@ -1103,7 +1251,8 @@ class Workflow:
                             process.wait()
                         if self.read(pid)['job'].get('status') != 'running':
                             return
-                        raise ValueError('任务超过 30 分钟，已停止。请稍后重试。')
+                        job['failureCode'] = 'execution_timeout'
+                        raise ValueError('制作任务达到 30 分钟执行上限，已停止；不是验收失败。已有文件和原样片均已保留。可重试任务；后续章节重试无需重复确认原样片。')
                     code = process.wait()
                 if not code:
                     break

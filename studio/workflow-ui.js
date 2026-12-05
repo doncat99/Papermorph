@@ -56,11 +56,18 @@ const VISUAL_OPTIONS = {
     {value:'Use explicit crossings only when the shot calls for them',title:'visual.set.occlusion.cross.title',description:'visual.set.occlusion.cross.description',illustration:'cross'}
   ],
   rule: [
-    {value:'Use only props required by the approved scene',illustration:'prop-essential',title:'visual.props.essential.title',description:'visual.props.essential.description'},
-    {value:'Keep prop position and handedness between adjacent shots',illustration:'prop-continuity',title:'visual.props.continuity.title',description:'visual.props.continuity.description'},
-    {value:'Introduce props only on a narration beat',illustration:'prop-cue',title:'visual.props.cue.title',description:'visual.props.cue.description'}
+    {value:'Use only props required by the approved scene',image:'assets/visual-continuity/prop-essential.webp',title:'visual.props.essential.title',description:'visual.props.essential.description'},
+    {value:'Keep prop position and handedness between adjacent shots',image:'assets/visual-continuity/prop-continuity.webp',title:'visual.props.continuity.title',description:'visual.props.continuity.description'},
+    {value:'Introduce props only on a narration beat',image:'assets/visual-continuity/prop-cue.webp',title:'visual.props.cue.title',description:'visual.props.cue.description'}
+  ],
+  motion: [
+    {value:'AI decides per shot',title:'visual.camera.auto.title',description:'visual.camera.auto.description'},
+    {value:'Prefer static holds',title:'visual.camera.static.title',description:'visual.camera.static.description'},
+    {value:'Prefer gentle push-ins and pull-outs',title:'visual.camera.zoom.title',description:'visual.camera.zoom.description'},
+    {value:'Prefer following the action',title:'visual.camera.follow.title',description:'visual.camera.follow.description'}
   ],
   framing: [
+    {value:'AI decides per shot',title:'visual.camera.auto.title',description:'visual.camera.auto.description'},
     {value:'Wide establishing shot',image:'assets/visual-camera/camera-wide.webp',title:'visual.camera.wide.title',description:'visual.camera.wide.description'},
     {value:'Medium wide by default',image:'assets/visual-camera/camera-medium-wide.webp',title:'visual.camera.mediumWide.title',description:'visual.camera.mediumWide.description'},
     {value:'Medium character shot',image:'assets/visual-camera/camera-medium.webp',title:'visual.camera.medium.title',description:'visual.camera.medium.description'},
@@ -68,6 +75,7 @@ const VISUAL_OPTIONS = {
     {value:'Overhead table view',image:'assets/visual-camera/camera-overhead.webp',title:'visual.camera.overhead.title',description:'visual.camera.overhead.description'}
   ],
   transition: [
+    {value:'AI decides per shot',title:'visual.camera.auto.title',description:'visual.camera.auto.description'},
     {value:'Cut only on a narration beat',image:'assets/visual-camera/transition-cut.webp',title:'visual.camera.cut.title',description:'visual.camera.cut.description'},
     {value:'Gentle dissolve between scenes',image:'assets/visual-camera/transition-dissolve.webp',title:'visual.camera.dissolve.title',description:'visual.camera.dissolve.description'},
     {value:'Match cut on a repeated action',image:'assets/visual-camera/transition-match.webp',title:'visual.camera.match.title',description:'visual.camera.match.description'},
@@ -128,8 +136,9 @@ function visualChoiceControl(value, key, field, multiple=false) {
         const selection=document.createElement('span'); selection.className='visual-choice-selection'; selection.append(input,title);
         copy.append(selection,description); label.append(copy);
       } else {
-        const title=document.createElement('span'); title.className='visual-choice-title'; title.textContent=option.value;
+        const title=document.createElement('span'); title.className='visual-choice-title'; title.textContent=option.title?t(option.title):option.value;
         label.append(input,title);
+        if(option.description){const description=document.createElement('small');description.textContent=t(option.description);label.append(description);}
       }
       wrap.append(label);
     });
@@ -382,13 +391,15 @@ function selectedVisualChoice(key, value) {
   if(!options.length) return null;
   const exact=options.find(option=>option.value===value);
   if(exact) return exact;
+  if(['framing','motion','transition'].includes(key)) return null;
   const words=String(value||'').toLowerCase().split(/[^a-z0-9]+/).filter(word=>word.length>3);
   const scored=options.map(option=>({option,score:words.reduce((score,word)=>score+(String(option.value).toLowerCase().includes(word)?1:0),0)})).sort((a,b)=>b.score-a.score);
   return scored[0]?.option || options[0];
 }
 function renderSelectedVisualChoice(target, key, value) {
   const option=selectedVisualChoice(key,value);
-  if(!option || (!option.image && !option.illustration)) return;
+  if(!option) return;
+  if(!option.image && !option.illustration){const title=document.createElement('strong');title.textContent=t(option.title);const hint=document.createElement('small');hint.textContent=t(option.description);target.replaceChildren(title,hint);target.classList.add('visual-camera-text-choice');return;}
   target.classList.add('visual-selected-choice');
   const image=option.illustration ? visualChoiceIllustration(option.illustration) : document.createElement('img');
   if(option.image){image.src=option.image;image.alt=t(option.title);image.loading='lazy';image.onerror=()=>{image.hidden=true;};}
@@ -482,8 +493,8 @@ function renderVisualCollection(value, kind, editable=false, running=false) {
     const actualIndex=index+offset;
     if(typeof item !== 'object' || item === null){wrapper.append(visualItem(`${t(`visual.${kind}`)} ${index+1}`, [['visual.value',item]]));return;}
     if(editable&&kind==='sets') wrapper.append(renderVisualSceneContext(item,actualIndex));
-    const title=item.name || item.shot || item.id || `${t(`visual.${kind}`)} ${actualIndex+1}`;
-    const fields=Object.entries(item).filter(([key])=>!['name','shot','id','layers','conceptCandidates','selectedConcept','imageReference','puppetType',...(editable&&kind==='sets'?['occlusion']:[])].includes(key)).map(([key,val])=>[visualFieldLabel(key),val]);
+    const title=kind==='camera'&&item.scope==='per-shot'?t('visual.camera.projectTitle'):item.name || item.shot || item.id || `${t(`visual.${kind}`)} ${actualIndex+1}`;
+    const fields=Object.entries(item).filter(([key])=>!['name','shot','id','layers','conceptCandidates','selectedConcept','imageReference','puppetType','scope',...(editable&&kind==='sets'?['occlusion']:[])].includes(key)).map(([key,val])=>[kind==='camera'&&['framing','transition'].includes(key)?t(`visual.camera.${key}Label`):visualFieldLabel(key),val]);
     const card=visualItem(title,fields);
     // Every editable list item must own its index. Without this binding,
     // collectVisualPackage() silently drops character design and puppet-type
@@ -492,7 +503,7 @@ function renderVisualCollection(value, kind, editable=false, running=false) {
       card.dataset.visualKind=kind;
       card.dataset.visualIndex=String(actualIndex);
     }
-    card.querySelectorAll('.visual-field dd').forEach((detail, fieldIndex)=>{ const key=Object.keys(item).filter(key=>!['name','shot','id','layers'].includes(key))[fieldIndex]; detail.dataset.visualKey=key; });
+    card.querySelectorAll('.visual-field dd').forEach((detail, fieldIndex)=>{ const key=Object.keys(item).filter(key=>!['name','shot','id','layers','conceptCandidates','selectedConcept','imageReference','puppetType','scope'].includes(key))[fieldIndex]; detail.dataset.visualKey=key; });
     card.querySelectorAll('.visual-field dd').forEach(detail=>{
       const key=detail.dataset.visualKey;
       if(VISUAL_OPTIONS[key]) renderSelectedVisualChoice(detail,key,item[key]);
@@ -587,6 +598,15 @@ function renderVisualSection(title, value, kind, editable=false, running=false) 
     const hint=document.createElement('p'); hint.className='help'; hint.textContent=t('visual.style.referenceHint'); card.append(hint);
   }
   if(kind==='cameraRules') {
+    const guide=document.createElement('aside');guide.className='visual-set-guide';
+    const title=document.createElement('strong');title.textContent=t('visual.camera.projectTitle');
+    const copy=document.createElement('p');copy.textContent=t('visual.camera.scopeHint');
+    const terms=document.createElement('small');terms.textContent=t('visual.camera.terms');guide.append(title,copy,terms);card.append(guide);
+    const legacy=Array.isArray(value)&&value.some(item=>item.scope!=='per-shot');
+    if(legacy){
+      const notice=document.createElement('p');notice.className='help';notice.textContent=t('visual.camera.legacy');card.append(notice);
+      if(editable){const reset=document.createElement('button');reset.type='button';reset.textContent=t('visual.camera.reset');reset.disabled=running||busy;reset.onclick=()=>{visualDraft=collectVisualPackage();visualDraft.cameraRules=[{name:'Whole-book camera direction',scope:'per-shot',framing:'AI decides per shot',motion:'AI decides per shot',transition:'AI decides per shot',safeArea:'Keep faces, captions and key props inside the central 80 percent'}];renderWorkflow();};card.append(reset);}
+    }
     const hint=document.createElement('p');hint.className='help';hint.textContent=t('visual.camera.referenceHint');card.append(hint);
   }
   if(kind==='sets' && editable) {
@@ -893,8 +913,19 @@ function renderWorkflow() {
   $('retry-plan').disabled=running||busy||!Object.keys(workflow.intake).length;
   $('edit-direction').disabled=running||busy;
   $('production-status').textContent=t(running?(job.kind==='plan'?'job.planWorking':'job.produceWorking'):job.status==='succeeded'?(job.kind==='plan'?'job.planDone':'job.produceDone'):(jobLabels[job.status]||'job.awaitStart'));
-  $('production-heading').textContent=t(job.kind==='plan'?'job.planHeading':'production.title');
-  document.querySelector('.production-steps').hidden=job.kind==='plan';
+  $('production-heading').textContent=t(job.kind==='plan'?'job.planHeading':job.kind==='continue'?'job.continue':job.kind==='revise'?'job.revise':job.kind==='verify'?'job.verify':'production.title');
+  const stepList=document.querySelector('.production-steps');
+  const pipeline=jobActivity?.pipeline;
+  stepList.hidden=!pipeline;
+  stepList.replaceChildren();
+  if(pipeline) for(const step of pipeline.steps||[]) {
+    const item=document.createElement('li');
+    const label=t(`production.phase.${step.phase||step.label}`);
+    item.textContent=(step.chapter?t('production.chapter',{number:step.chapter})+' · ':'')+label+' · '+t(`production.state.${step.status}`)+(step.reusedFrom?' · '+t('production.reused'):'');
+    item.dataset.state=step.status==='succeeded'?'done':step.status==='running'?'active':'failed';
+    if(step.status==='running') item.setAttribute('aria-current','step');
+    stepList.append(item);
+  }
   const activityBox=$('production-activity');
   const tracksProduction=['produce','revise','continue'].includes(job.kind);
   const completed=job.status==='succeeded', failed=job.status==='failed';
@@ -903,22 +934,17 @@ function renderWorkflow() {
     const activity=jobActivity||{};
     const idle=activity.idleSeconds;
     const stale=running&&(idle==null||idle>=60);
-    const phase=completed?'browser':activity.phase||'authoring';
+    const phase=activity.phase||'working';
     const elapsed=age(activity.elapsedSeconds);
     const detail=completed?t('production.completedIn',{time:elapsed}):failed?t('production.failedAfter',{time:elapsed}):idle==null?t('production.waitingLog'):idle>=300?t('production.stalled',{time:age(idle)}):idle>=60?t('production.noActivity',{time:age(idle)}):t('production.lastActivity',{time:age(idle)});
-    activityBox.textContent=completed||failed?detail:`${t(`production.phase.${phase}`)} · ${t('production.elapsed',{time:elapsed})}. ${detail}`;
+    const count=pipeline?t('production.chapterCount',{done:pipeline.completedChapters?.length||0,total:pipeline.totalChapters||0})+' · ':'';
+    activityBox.textContent=count+(completed||failed?detail:`${t(`production.phase.${phase}`)} · ${t('production.elapsed',{time:elapsed})}. ${detail}`);
     activityBox.dataset.stale=String(stale);
-    const index={authoring:0,visuals:1,checks:3,browser:3}[phase]??0;
-    for(const step of document.querySelectorAll('[data-progress-step]')) {
-      const stepIndex={authoring:0,visuals:1,checks:3,browser:3}[step.dataset.progressStep];
-      const stepDone=completed||stepIndex<index||(phase==='checks'&&step.dataset.progressStep==='visuals');
-      step.dataset.state=stepDone?'done':stepIndex===index?'active':'pending';
-    }
   } else activityBox.removeAttribute('data-stale');
   $('job-error').hidden=!job.error;$('job-error').textContent=job.error||'';
   $('cancel-job').hidden=!running;$('cancel-job').disabled=busy;
   $('retry-job').hidden=!['failed','interrupted','cancelled'].includes(job.status);$('retry-job').disabled=busy;
-  $('verify-existing').hidden=!['failed','interrupted','cancelled'].includes(job.status)||job.kind==='plan';$('verify-existing').disabled=busy||workflow.artifactStale;
+  $('verify-existing').hidden=!['failed','interrupted','cancelled'].includes(job.status)||job.kind==='plan'||!!pipeline;$('verify-existing').disabled=busy||workflow.artifactStale;
   $('go-review').hidden=!workflow.artifact;$('go-review').disabled=busy;
   $('review-empty').hidden=!!workflow.artifact;$('review-content').hidden=!workflow.artifact;
   if(workflow.artifact) {
@@ -930,7 +956,7 @@ function renderWorkflow() {
   $('revise').disabled=running||busy||!workflow.planApproved||workflowDirty;
   const verified=workflow.artifact?.verification?.version===1&&workflow.artifact.verification.passed;
   $('verify-artifact').hidden=!workflow.artifact;$('verify-artifact').disabled=running||busy||workflowDirty||planDirty||workflow.artifactStale;
-  $('approve-artifact').disabled=running||busy||job.status!=='succeeded'||!workflow.planApproved||workflowDirty||planDirty||workflow.artifactStale||!verified;
+  $('approve-artifact').disabled=running||busy||job.status!=='succeeded'||!workflow.planApproved||workflowDirty||planDirty||workflow.artifactStale||!verified||workflow.artifact?.directorReport?.passed===false;
   $('approve-artifact').textContent=t(workflow.artifactApproved?'job.artifactApproved':'action.approve');
   $('generated-export').disabled=!workflow.artifactApproved||running||busy||workflowDirty||planDirty;
   const delivery = workflow.contract?.artifacts?.delivery;

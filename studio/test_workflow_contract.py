@@ -72,9 +72,9 @@ class WorkflowContractTest(unittest.TestCase):
             }}},
         })
 
-        self.assertFalse(migrated['planApproved'])
+        self.assertTrue(migrated['planApproved'])
         self.assertEqual(migrated['contract']['artifacts']['visualPackage']['status'], 'missing')
-        self.assertEqual(migrated['contract']['stage'], 'story')
+        self.assertEqual(migrated['contract']['stage'], 'visual')
 
 
 if __name__ == '__main__':

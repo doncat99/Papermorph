@@ -170,6 +170,13 @@ def validate_visual_package(package, expected_characters=None):
                         raise ValueError("角色制作类型无效")
                 elif not isinstance(field_value, str):
                     raise ValueError("视觉包字段必须是文本")
+    if any('scope' in rule for rule in package['cameraRules']) and len(package['cameraRules']) != 1:
+        raise ValueError('全书只设置一套镜头偏好，具体镜头由分镜决定')
+    for rule in package['cameraRules']:
+        # Legacy chapter rules remain readable; new policies are explicitly shot-scoped.
+        if 'scope' in rule:
+            if rule['scope'] != 'per-shot' or any(not rule.get(field, '').strip() for field in ('framing', 'motion', 'transition', 'safeArea')):
+                raise ValueError('镜头方向必须逐镜头决定，并包含景别、运镜、转场和安全区')
     characters = package['characters']
     names = [item['name'].strip() for item in characters]
     if any(name.casefold() in ('narrative subjects', 'story characters', 'characters', 'subjects') for name in names):
