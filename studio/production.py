@@ -42,6 +42,40 @@ def codex_session_id(log_path):
     return None
 
 
+def codex_session_history(job_folder, step_id, max_hops=16):
+    """Find a resumable session in this job or an earlier retry in its chain."""
+    jobs_root = job_folder.parent.resolve()
+    current = job_folder
+    visited = set()
+    for _ in range(max_hops):
+        if current.name in visited or current.name in ('', '.', '..'):
+            break
+        visited.add(current.name)
+        try:
+            if current.is_symlink() or not current.resolve().is_relative_to(jobs_root):
+                break
+            manifest = json.loads((current / 'pipeline.json').read_text(encoding='utf-8'))
+            steps = manifest.get('steps', []) if isinstance(manifest, dict) else []
+            step = next((item for item in steps if isinstance(item, dict) and item.get('id') == step_id), {})
+            session_id = step.get('sessionId') or codex_session_id(current / 'steps' / step_id / 'agent.log')
+            session_cwd = step.get('sessionCwd') or str((current / 'steps' / step_id / 'work').resolve())
+            if (isinstance(session_id, str) and re.fullmatch(r'[0-9a-fA-F-]{36}', session_id)
+                    and Path(session_cwd).is_dir() and not Path(session_cwd).is_symlink()):
+                return session_id, session_cwd
+        except (OSError, ValueError, TypeError):
+            pass
+        try:
+            snapshot = json.loads((current / 'snapshot.json').read_text(encoding='utf-8'))
+            job = snapshot.get('job', {}) if isinstance(snapshot, dict) else {}
+            parent_id = job.get('resumeJobId') if isinstance(job, dict) else None
+            if not isinstance(parent_id, str) or Path(parent_id).name != parent_id:
+                break
+            current = jobs_root / parent_id
+        except (OSError, ValueError, TypeError):
+            break
+    return None, None
+
+
 def files(root):
     result = {}
     for path in sorted(root.rglob('*')):
@@ -218,8 +252,12 @@ class Production:
                     # The failed candidate is isolated from accepted work. Resume it
                     # in a new job directory, retaining generated files and request context.
                     shutil.copytree(failed_work, destination / 'work')
-                    session_id = failed.get('sessionId') or codex_session_id(prior_folder / 'steps' / key / 'agent.log')
-                    session_cwd = failed.get('sessionCwd') or (str(failed_work.resolve()) if session_id else '')
+                    session_id = failed.get('sessionId')
+                    session_cwd = failed.get('sessionCwd')
+                    if not session_id:
+                        session_id, session_cwd = codex_session_history(prior_folder, key)
+                    elif not session_cwd:
+                        session_cwd = str(failed_work.resolve())
                     record.update(resumedFrom=manifest['jobId'],
                                   resumeMode='session' if session_id and session_cwd else 'files')
                     if session_id and session_cwd:

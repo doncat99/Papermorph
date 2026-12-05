@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from production import Production, checkpoint_files, codex_session_id, protected
+from production import Production, checkpoint_files, codex_session_history, codex_session_id, protected
 
 
 class ProductionTest(unittest.TestCase):
@@ -52,6 +52,21 @@ class ProductionTest(unittest.TestCase):
         ]))
 
         self.assertEqual(codex_session_id(log), session_id)
+
+    def test_retry_finds_session_through_intermediate_job_that_failed_before_agent_start(self):
+        jobs = self.root / 'jobs'
+        original = jobs / 'original'
+        intermediary = jobs / 'intermediary'
+        (original / 'steps/shared-design/work').mkdir(parents=True)
+        (intermediary / 'steps/shared-design/work').mkdir(parents=True)
+        session_id = '01a243da-58d2-7e70-b3ae-46d4dcce5f52'
+        (original / 'steps/shared-design/agent.log').write_text(f'session id: {session_id}\n')
+        (original / 'pipeline.json').write_text(json.dumps({'steps': [{'id': 'shared-design', 'status': 'failed'}]}))
+        (intermediary / 'pipeline.json').write_text(json.dumps({'steps': [{'id': 'shared-design', 'status': 'failed'}]}))
+        (intermediary / 'snapshot.json').write_text(json.dumps({'job': {'resumeJobId': 'original'}}))
+
+        self.assertEqual(codex_session_history(intermediary, 'shared-design'),
+                         (session_id, str((original / 'steps/shared-design/work').resolve())))
 
     def test_failure_never_promotes_candidate_and_success_receipt_survives_new_instance(self):
         def broken(dest):
