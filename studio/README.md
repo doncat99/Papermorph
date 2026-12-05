@@ -82,9 +82,14 @@ Pixel provenance and sampled joint motion do not replace director review: silhou
 chapter count. The UI does not infer completion from agent log keywords. Each
 step has an isolated `steps/<step>/work`, input and resume keys, timestamps, logs,
 and an output fingerprint. The original pilot and last accepted workspace remain
-intact on failure or cancellation. Retry reuses completed steps only when inputs,
-dependency output, tool versions and checkpoint file hashes still match. It can
-also continue the failed step from its saved candidate when approved inputs and
+intact on failure or cancellation. Retry reuses completed steps when the approved
+input contract, dependency output and checkpoint file hashes still match. Host
+tool fingerprints are scoped to the deterministic step that consumes them; a
+changed host validator reruns acceptance without forcing completed model-generation
+steps to run again. A cached chapter whose host tool fingerprint changed must pass
+current chapter acceptance before reuse. Retry searches the full retry ancestry,
+so an intermediate cancelled job does not hide earlier successful checkpoints. It
+can also continue the failed step from its saved candidate when approved inputs and
 the prior output match; this partial work is revalidated before it is promoted.
 Older failed jobs without resume keys require a matching job snapshot and safe
 working tree. Changed inputs or symlinks discard partial recovery and start a clean

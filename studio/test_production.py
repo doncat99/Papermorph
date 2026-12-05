@@ -246,6 +246,82 @@ class ProductionTest(unittest.TestCase):
         self.assertEqual(retry.data['steps'][0]['reusedFrom'], 'one')
         self.assertEqual(retry.data['completedChapters'], [1])
 
+    def test_host_tool_change_reuses_chapter_output_then_runs_current_acceptance(self):
+        self.pipeline.step('ch01', 'chapter', {'story': 'A', 'tools': {'runtime': 'old'}},
+                           self.action, chapter=1)
+        retry = self.make('two', 'one')
+        self.flow.read.return_value['job']['id'] = 'two'
+        action = Mock(side_effect=AssertionError('valid output should not be regenerated'))
+        retry.step('ch01', 'chapter', {'story': 'A', 'tools': {'runtime': 'new'}},
+                   action, chapter=1)
+        action.assert_not_called()
+        self.flow.check_artifact.assert_called_once_with('project', retry.state,
+                                                         retry.folder / 'steps/ch01', chapter='ch01')
+        record = retry.data['steps'][0]
+        self.assertEqual(record['reusedFrom'], 'one')
+        self.assertTrue(record['reuseDecision']['hostRevalidated'])
+
+    def test_host_only_code_change_does_not_repeat_completed_generation_step(self):
+        self.pipeline.step('shared-design', 'design', {'story': 'A', 'tools': {'host': 'old'}}, self.action)
+        retry = self.make('two', 'one')
+        self.flow.read.return_value['job']['id'] = 'two'
+        model_call = Mock(side_effect=AssertionError('must reuse the generated design'))
+        retry.step('shared-design', 'design', {'story': 'A', 'tools': {'host': 'new'}}, model_call)
+        model_call.assert_not_called()
+        self.assertEqual(retry.data['steps'][0]['reusedFrom'], 'one')
+
+    def test_retry_finds_successful_checkpoint_behind_cancelled_intermediate_job(self):
+        self.pipeline.step('shared-design', 'design', {'story': 'A'}, self.action)
+        middle = self.root / 'middle'
+        (middle / 'steps').mkdir(parents=True)
+        (middle / 'pipeline.json').write_text(json.dumps({'version': 1, 'jobId': 'middle', 'steps': []}))
+        (middle / 'snapshot.json').write_text(json.dumps({'job': {'resumeJobId': 'one'}}))
+        folder = self.root / 'three'
+        (folder / 'work/site/book').mkdir(parents=True)
+        (folder / 'work/site/book/index.html').write_text('cover')
+        state = {'job': {'id': 'three', 'status': 'running', 'resumeJobId': 'middle'}}
+        retry = Production(self.flow, 'project', state, folder, {}, '')
+        self.flow.read.return_value['job']['id'] = 'three'
+        generation = Mock(side_effect=AssertionError('the ancestor generation result should be reused'))
+        retry.step('shared-design', 'design', {'story': 'A'}, generation)
+        generation.assert_not_called()
+        self.assertEqual(retry.data['steps'][0]['reusedFrom'], 'one')
+
+    def test_retry_finds_failed_partial_checkpoint_behind_cancelled_intermediate_job(self):
+        def fail_with_partial(dest):
+            partial = dest / 'work/books/book/shared-kit.md'
+            partial.parent.mkdir(parents=True)
+            partial.write_text('already completed declarations')
+            raise ValueError('interrupted')
+        with self.assertRaisesRegex(ValueError, 'interrupted'):
+            self.pipeline.step('shared-design', 'design', {'story': 'A'}, fail_with_partial)
+        middle = self.root / 'middle'
+        (middle / 'steps').mkdir(parents=True)
+        (middle / 'pipeline.json').write_text(json.dumps({'version': 1, 'jobId': 'middle', 'steps': []}))
+        (middle / 'snapshot.json').write_text(json.dumps({'job': {'resumeJobId': 'one'}}))
+        folder = self.root / 'three'
+        (folder / 'work/site/book').mkdir(parents=True)
+        (folder / 'work/site/book/index.html').write_text('cover')
+        state = {'job': {'id': 'three', 'status': 'running', 'resumeJobId': 'middle'}}
+        retry = Production(self.flow, 'project', state, folder, {}, '')
+        self.flow.read.return_value['job']['id'] = 'three'
+        seen = []
+        retry.step('shared-design', 'design', {'story': 'A'},
+                   lambda dest: seen.append((dest / 'work/books/book/shared-kit.md').read_text()))
+        self.assertEqual(seen, ['already completed declarations'])
+        self.assertEqual(retry.data['steps'][0]['resumedFrom'], 'one')
+
+    def test_strict_host_step_reruns_when_its_tool_fingerprint_changes(self):
+        self.pipeline.step('shared-validate', 'validate', {'story': 'A', 'tools': {'validator': 'old'}},
+                           self.action, strict_tools=True)
+        retry = self.make('two', 'one')
+        self.flow.read.return_value['job']['id'] = 'two'
+        action = Mock(side_effect=self.action)
+        retry.step('shared-validate', 'validate', {'story': 'A', 'tools': {'validator': 'new'}},
+                   action, strict_tools=True)
+        action.assert_called_once()
+        self.assertNotIn('reusedFrom', retry.data['steps'][0])
+
     def test_changed_inputs_or_tampered_checkpoint_are_rebuilt(self):
         self.pipeline.step('ch01', 'chapter', {'text': 'A'}, self.action)
         retry = self.make('two', 'one')

@@ -107,8 +107,7 @@ def safe_tree(root):
 
 
 def resume_digest(inputs, previous_output):
-    # Tool source hashes invalidate completed receipts, but should not discard
-    # useful partial work when the approved user inputs and prior output match.
+    # Tool fingerprints are tracked separately from the stable user contract.
     stable = {key: value for key, value in inputs.items() if key != 'tools'}
     return digest({'version': VERSION, 'inputs': stable, 'previousOutput': previous_output})
 
@@ -237,16 +236,28 @@ class Production:
         self.path = folder / 'pipeline.json'
         self.data = {'version': VERSION, 'jobId': state['job']['id'], 'steps': [], 'completedChapters': [], 'updatedAt': time.time()}
         self.previous = None
+        self.previous_jobs = []
         self.rebuild_pilot = False
         resume = state['job'].get('resumeJobId', '')
-        if resume and Path(resume).name == resume:
+        visited = set()
+        for _ in range(16):
+            if not isinstance(resume, str) or not resume or Path(resume).name != resume or resume in visited:
+                break
+            visited.add(resume)
             candidate = folder.parent / resume
             try:
                 manifest = json.loads((candidate / 'pipeline.json').read_text())
                 if manifest.get('version') == VERSION:
-                    self.previous = (candidate, manifest)
-            except (OSError, ValueError):
-                pass
+                    self.previous_jobs.append((candidate, manifest))
+                    if self.previous is None:
+                        self.previous = (candidate, manifest)
+                snapshot = json.loads((candidate / 'snapshot.json').read_text())
+                next_resume = snapshot.get('job', {}).get('resumeJobId')
+                if not isinstance(next_resume, str):
+                    break
+                resume = next_resume
+            except (OSError, ValueError, TypeError):
+                break
 
     def save(self):
         from workflow import atomic_json
@@ -280,7 +291,7 @@ class Production:
         record.setdefault('phaseStartedAt', {})[name] = now
         self.save()
 
-    def step(self, key, label, inputs, action, chapter=None):
+    def step(self, key, label, inputs, action, chapter=None, strict_tools=False):
         self.alive()
         base_output = checkpoint_files(self.work)
         token = digest({'version': VERSION, 'inputs': inputs, 'previousOutput': base_output})
@@ -296,25 +307,81 @@ class Production:
         destination = self.folder / 'steps' / key
         destination.mkdir(parents=True, exist_ok=True)
         try:
-            if self.previous:
-                prior_folder, manifest = self.previous
-                prior = next((s for s in manifest['steps'] if s['id'] == key and s.get('inputKey') == token and s['status'] == 'succeeded'), None)
-                prior_work = prior_folder / 'steps' / key / 'work'
+            if self.previous_jobs:
+                prior_folder = manifest = prior = None
+                contract_match = False
+                for source_folder, source_manifest in self.previous_jobs:
+                    succeeded = [s for s in source_manifest.get('steps', [])
+                                 if s.get('id') == key and s.get('status') == 'succeeded']
+                    candidate_step = next((s for s in reversed(succeeded) if s.get('inputKey') == token), None)
+                    exact_match = candidate_step is not None
+                    if candidate_step is None and not strict_tools:
+                        # A tool-version change can invalidate host checks without
+                        # changing the user request or the step's upstream output.
+                        candidate_step = next((s for s in reversed(succeeded)
+                                               if s.get('resumeKey') == resume_token), None)
+                    if candidate_step is None:
+                        continue
+                    candidate_work = source_folder / 'steps' / key / 'work'
+                    try:
+                        reusable_candidate = (candidate_step.get('output') == checkpoint_files(candidate_work)
+                                              and any(candidate_step['output'].values()))
+                    except (OSError, ValueError, KeyError, TypeError):
+                        reusable_candidate = False
+                    if reusable_candidate:
+                        prior_folder, manifest, prior = source_folder, source_manifest, candidate_step
+                        contract_match = exact_match
+                        break
+                prior_work = prior_folder / 'steps' / key / 'work' if prior_folder else None
                 try:
-                    reusable = prior and prior.get('output') == checkpoint_files(prior_work) and any(prior['output'].values())
+                    reusable = bool(prior)
                 except (OSError, ValueError):
                     reusable = False
                 if reusable:
-                    copy_output(prior_work, self.work)
                     shutil.copytree(prior_work, destination / 'work')
-                    record.update(status='succeeded', reusedFrom=manifest['jobId'], output=prior['output'], finishedAt=time.time(),
-                                  reuseDecision={'reused': True, 'reason': '输入契约及前序输出哈希匹配，且已完成步骤产物哈希未变化。',
-                                                 'sourceJobId': manifest['jobId']})
-                    if chapter:
-                        self.data['completedChapters'].append(chapter)
-                    self.save()
-                    return
-                failed = next((s for s in reversed(manifest['steps']) if s['id'] == key and s.get('status') in ('failed', 'running')), None)
+                    if not contract_match and chapter:
+                        try:
+                            self.flow.check_artifact(self.pid, self.state, destination,
+                                                     chapter=f'ch{chapter:02d}')
+                        except Exception as exc:
+                            # The artifact still matches its production contract,
+                            # but the current host acceptance no longer accepts it.
+                            # Keep the prior workspace isolated and let the normal
+                            # step repair/regeneration path handle the finding.
+                            shutil.rmtree(destination / 'work')
+                            record['staleCheckpoint'] = {
+                                'sourceJobId': manifest['jobId'],
+                                'reason': '工具版本变化后，当前宿主验收未通过；转入本步骤修复。',
+                                'error': str(exc),
+                            }
+                            reusable = False
+                    if reusable:
+                        copy_output(prior_work, self.work)
+                        record.update(status='succeeded', reusedFrom=manifest['jobId'], output=prior['output'], finishedAt=time.time(),
+                                      reuseDecision={'reused': True,
+                                                     'reason': ('输入与前序输出匹配；源码工具变化已由当前宿主验收复核。'
+                                                                if not contract_match else '输入契约及前序输出哈希匹配，且已完成步骤产物哈希未变化。'),
+                                                     'sourceJobId': manifest['jobId'],
+                                                     'hostRevalidated': bool(not contract_match and chapter)})
+                        if chapter:
+                            self.data['completedChapters'].append(chapter)
+                        self.save()
+                        return
+                resume_folder, resume_manifest = self.previous
+                prior_folder, manifest = resume_folder, resume_manifest
+                failed = None
+                for source_folder, source_manifest in self.previous_jobs:
+                    candidate_step = next((s for s in reversed(source_manifest.get('steps', []))
+                                           if s.get('id') == key and s.get('status') in ('failed', 'running')), None)
+                    candidate_work = source_folder / 'steps' / key / 'work'
+                    if not candidate_step or not safe_tree(candidate_work):
+                        continue
+                    resume_key_matches = (candidate_step.get('resumeKey') == resume_token
+                                          and candidate_step.get('baseOutput') == base_output)
+                    legacy_immediate = (source_folder == resume_folder and not candidate_step.get('resumeKey'))
+                    if resume_key_matches or legacy_immediate:
+                        prior_folder, manifest, failed = source_folder, source_manifest, candidate_step
+                        break
                 failed_work = prior_folder / 'steps' / key / 'work'
                 can_resume = bool(failed and safe_tree(failed_work))
                 if can_resume and failed.get('resumeKey'):
@@ -726,15 +793,16 @@ class Production:
             self.save()
             raise
         self.save()
-        # Tool/code changes invalidate receipts just like changed user inputs do.
+        # Keep generation inputs stable across host-only code changes. Each host
+        # tool fingerprint belongs only to the step that consumes that tool.
         from workflow import ROOT, SKILL
         tools = {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest()
                  for p in [ROOT / 'studio/production.py', ROOT / 'studio/runtime_check.py', ROOT / 'studio/cast_assets.py', ROOT / 'studio/workflow.py', *sorted((ROOT / 'engine').rglob('*.js')), *sorted((SKILL / 'scripts').glob('*.py'))]}
-        shared_inputs = {'title': self.brief['title'], 'visual': self.brief['visualPackage'], 'tier': self.brief['tier'], 'language': self.brief['language'], 'tools': tools}
+        shared_inputs = {'title': self.brief['title'], 'visual': self.brief['visualPackage'], 'tier': self.brief['tier'], 'language': self.brief['language']}
         if self.brief['task'] == 'continue':
             try:
-                self.step('pilot', 'pilot', {**shared_inputs, 'artifact': self.state['artifact']['verification']},
-                          lambda dest: self.flow.check_artifact(self.pid, self.state, dest, chapter='ch01'), chapter=1)
+                self.step('pilot', 'pilot', {**shared_inputs, 'artifact': self.state['artifact']['verification'], 'tools': tools},
+                          lambda dest: self.flow.check_artifact(self.pid, self.state, dest, chapter='ch01'), chapter=1, strict_tools=True)
             except ValueError as exc:
                 if '宿主浏览器验收不可用' in str(exc) or '未写入验收证据' in str(exc):
                     raise
@@ -748,9 +816,14 @@ class Production:
         shared_inputs = {**shared_inputs, 'locations': [c['visual'] for c in self.brief['plan']['chapters']], 'feedback': self.brief['feedback'], 'rebuildPilot': self.rebuild_pilot}
         original, original_sketches, manifests = self.shared_snapshot()
         self.step('shared-design', 'shared_design', shared_inputs, self.shared_design)
-        self.step('shared-cast', 'shared_cast', {'visual': self.brief['visualPackage']}, self.cast)
-        self.step('shared-bake', 'shared_bake', {'sets': files(self.work / 'books')}, lambda dest: self.bake(dest, original_sketches))
-        self.step('shared-validate', 'shared_validate', {'visual': self.brief['visualPackage'], 'task': self.brief['task'], 'rebuildPilot': self.rebuild_pilot}, lambda dest: self.shared_validate(dest, original, manifests))
+        cast_tools = {name: value for name, value in tools.items() if name.endswith('studio/cast_assets.py')}
+        bake_tools = {name: value for name, value in tools.items() if name.endswith('bake_sets.py')}
+        self.step('shared-cast', 'shared_cast', {'visual': self.brief['visualPackage'], 'tools': cast_tools}, self.cast, strict_tools=True)
+        self.step('shared-bake', 'shared_bake', {'sets': files(self.work / 'books'), 'tools': bake_tools}, lambda dest: self.bake(dest, original_sketches), strict_tools=True)
+        validation_tools = {name: value for name, value in tools.items()
+                            if name.endswith(('studio/production.py', 'studio/runtime_check.py', 'studio/cast_assets.py', 'studio/workflow.py'))
+                            or name.startswith('engine/') or '/scripts/' in name}
+        self.step('shared-validate', 'shared_validate', {'visual': self.brief['visualPackage'], 'task': self.brief['task'], 'rebuildPilot': self.rebuild_pilot, 'tools': validation_tools}, lambda dest: self.shared_validate(dest, original, manifests), strict_tools=True)
         first = 2 if self.brief['task'] == 'continue' and not self.rebuild_pilot else 1
         for number in range(first, self.data['totalChapters'] + 1):
             asset = self.brief['narrationAssets'][number - 1]
