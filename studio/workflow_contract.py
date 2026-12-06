@@ -144,29 +144,80 @@ def validate_visual_package(package, expected_characters=None):
     return deepcopy(package)
 
 
-def can_enter(stage, contract):
-    """Return whether the next production gate has its prerequisites."""
-    artifacts = contract.get("artifacts", {})
-    required = {
-        "story": ("understanding", ("pending", "ready", "approved")),
-        "visual": ("storyPackage", ("approved",)),
-        "storyboard": ("visualPackage", ("approved",)),
-        "animatic": ("storyboard", ("approved",)),
-        "production": ("animatic", ("approved",)),
-        "review": ("productionManifest", ("ready", "passed")),
-        "delivery": ("directorReview", ("approved",)),
+def stage_access(state):
+    """Return the single authoritative UI gate map for the current project."""
+    state = state if isinstance(state, dict) else {}
+    contract = state.get("contract") if isinstance(state.get("contract"), dict) else {}
+    artifacts = contract.get("artifacts") if isinstance(contract.get("artifacts"), dict) else {}
+    status = lambda name: (artifacts.get(name) or {}).get("status")
+    plan = state.get("plan") if isinstance(state.get("plan"), dict) else None
+    tier = (state.get("intake") or {}).get("tier")
+    visual = artifacts.get("visualPackage") or {}
+    cast = ((visual.get("package") or {}).get("characters") or []) if isinstance(visual.get("package"), dict) else []
+    cast_confirmed = tier != "picture" or bool(cast) and all(
+        item.get("designStatus") == "approved" and item.get("selectedConcept")
+        for item in cast if isinstance(item, dict)
+    ) and all(isinstance(item, dict) for item in cast)
+    artifact_current = bool(state.get("artifact")) and not state.get("artifactStale")
+    production_complete = artifact_current and (state.get("job") or {}).get("status") == "succeeded"
+    director_approved = (state.get("artifactApproved") is True
+                         and status("directorReview") == "approved")
+
+    cast_approved = state.get("castApproved") is True and cast_confirmed
+    gates = {
+        "intake": (True, None),
+        "plan": (bool(plan) or status("storyPackage") in ("ready", "approved"), "intake"),
+        "cast": (state.get("planApproved") is True, "plan"),
+        "visual": (state.get("planApproved") is True and cast_approved, "cast"),
+        "animatic": (status("visualPackage") == "approved", "visual"),
+        "production": (status("animatic") == "approved", "animatic"),
+        "review": (production_complete, "production"),
+        "delivery": (director_approved, "review"),
     }
-    if stage not in required:
-        return stage == "understanding"
-    name, statuses = required[stage]
-    return artifacts.get(name, {}).get("status") in statuses
+
+    # Keep the active/recovery step reachable, while every later step remains
+    # closed until its prerequisite is actually complete.
+    current = {
+        "understanding": "intake", "story": "plan", "visual": "cast",
+        "storyboard": "animatic", "animatic": "animatic",
+        "production": "production", "review": "review", "delivery": "delivery",
+    }.get(contract.get("stage"))
+    job = state.get("job") or {}
+    recovery = {
+        "plan": "plan", "cast": "cast", "cast-designs": "cast",
+        "visual": "visual", "storyboard": "animatic",
+        "produce": "production", "revise": "production",
+        "continue": "production", "verify": "review",
+    }.get(job.get("kind"))
+    if job.get("status") in ("running", "failed", "interrupted", "cancelled"):
+        current = recovery or current
+    if contract.get("stage") == "visual" and cast_approved:
+        current = "visual"
+    if state.get("planApproved") and not cast_approved:
+        current = "cast"
+
+    result = {}
+    for stage, (ready, blocked_by) in gates.items():
+        allowed = ready or stage in ("intake", current)
+        result[stage] = {"allowed": bool(allowed), "blockedBy": None if allowed else blocked_by}
+    return result
+
+
+def can_enter(stage, contract):
+    """Compatibility-free gate check using the complete workflow state."""
+    state = contract if isinstance(contract, dict) and "contract" in contract else {"contract": contract}
+    ui_stage = {
+        "understanding": "intake", "story": "plan", "visual": "visual",
+        "storyboard": "animatic", "animatic": "animatic",
+    }.get(stage, stage)
+    return bool(stage_access(state).get(ui_stage, {}).get("allowed"))
 
 
 def set_stage(state, stage):
     state = require_current_state(state)
     if stage not in STAGES:
         raise ValueError("Invalid Studio workflow stage")
-    if not can_enter(stage, state["contract"]):
+    if not can_enter(stage, state):
         raise ValueError("Workflow gate is not satisfied: " + stage)
     state["contract"]["stage"] = stage
     validate(state["contract"])

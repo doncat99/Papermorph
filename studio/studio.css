@@ -134,3 +134,5 @@
 .visual-package-cameraRules .visual-choice-radio:not(.visual-choice-card)>small{grid-column:2;color:#526b5e;font-weight:400;line-height:1.5}
 
 .production-steps li[data-state="failed"]{color:#a34339}.production-steps{display:grid;gap:8px;line-height:1.65;margin:18px 0 24px}.production-steps[hidden]{display:none}.production-steps li{overflow-wrap:anywhere}
+
+.flow-nav button.locked{color:#87958e;background:transparent;cursor:not-allowed;opacity:.62}.flow-nav button.locked:hover{color:#64756e;background:#f4f7f5}

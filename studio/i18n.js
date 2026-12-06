@@ -269,6 +269,13 @@ Object.assign(I18N.en, {
   "visual.camera.transitionLabel": "Transition preference"
 });
 
+Object.assign(I18N.zh, {
+  "stage.locked": "请先完成“{stage}”阶段，下一步才会开放。"
+});
+Object.assign(I18N.en, {
+  "stage.locked": "Complete “{stage}” before continuing to the next step."
+});
+
 let locale = localStorage.getItem('ontoscience-studio-locale') || (navigator.language?.toLowerCase().startsWith('zh') ? 'zh' : 'en');
 function t(key, values={}) { return (I18N[locale]?.[key] || I18N.zh[key] || key).replace(/\{(\w+)\}/g, (_, name) => values[name] ?? `{${name}}`); }
 function applyTranslations() {

@@ -16,7 +16,7 @@ import time
 import uuid
 from pathlib import Path
 
-from workflow_contract import new_contract, set_artifact, set_stage, validate, validate_visual_package
+from workflow_contract import new_contract, set_artifact, set_stage, stage_access, validate, validate_visual_package
 from character_concepts import concept_path, generate_character_concepts
 from cast_assets import validate as validate_cast_assets
 from production import codex_session_id
@@ -693,7 +693,7 @@ class Workflow:
 
     def read(self, pid):
         path = self.folder(pid) / 'workflow.json'
-        state = json.loads(path.read_text()) if path.exists() else {'intake': {}, 'sources': [], 'plan': None, 'planApproved': False, 'artifact': None, 'artifactApproved': False, 'job': {}, 'contract': new_contract()}
+        state = json.loads(path.read_text()) if path.exists() else {'intake': {}, 'sources': [], 'plan': None, 'planApproved': False, 'castApproved': False, 'artifact': None, 'artifactApproved': False, 'job': {}, 'contract': new_contract()}
         if not isinstance(state, dict) or not isinstance(state.get('contract'), dict):
             raise ValueError('项目缺少当前 Studio workflow contract；旧项目格式不受支持。')
         validate(state['contract'])
@@ -767,6 +767,7 @@ class Workflow:
             changed = True
         if changed:
             atomic_json(path, state)
+        state['stageAccess'] = stage_access(state)
         return state
 
     def _generate_cast_designs(self, pid, state, job):
@@ -1020,6 +1021,7 @@ class Workflow:
         return state
 
     def write(self, pid, state):
+        state['stageAccess'] = stage_access(state)
         atomic_json(self.folder(pid) / 'workflow.json', state)
 
     def available(self):
@@ -1071,7 +1073,7 @@ class Workflow:
                 if clean['engine'] == 'kokoro' and clean['language'] != 'en':
                     raise ValueError('当前 Kokoro 逐词时间仅支持英文，请选择 Edge 或英文')
                 if clean != {key: state['intake'].get(key, '') for key in limits}:
-                    state.update(intake=clean, planApproved=False, artifactApproved=False, artifactStale=True, plan=None)
+                    state.update(intake=clean, planApproved=False, castApproved=False, artifactApproved=False, artifactStale=True, plan=None)
                     state['chapterAudio'] = {}
                     state = set_artifact(state, 'soundPackage', 'missing', alignedChapters=0, totalChapters=0)
                     state = set_artifact(state, 'animatic', 'missing')
@@ -1094,11 +1096,11 @@ class Workflow:
                 target.parent.mkdir(exist_ok=True)
                 target.write_bytes(raw)
                 state['sources'].append({'file': fid, 'name': Path(name).name, 'size': len(raw)})
-                state.update(plan=None, planApproved=False, artifactApproved=False, artifactStale=True)
+                state.update(plan=None, planApproved=False, castApproved=False, artifactApproved=False, artifactStale=True)
                 state['contract']['artifacts']['visualPackage'] = {'status': 'missing', 'version': 0, 'approvedAt': None, 'updatedAt': None, 'path': None, 'inputFingerprint': None}
             elif action == 'remove-source':
                 state['sources'] = [s for s in state['sources'] if s['file'] != data.get('file')]
-                state.update(plan=None, planApproved=False, artifactApproved=False, artifactStale=True)
+                state.update(plan=None, planApproved=False, castApproved=False, artifactApproved=False, artifactStale=True)
                 state['contract']['artifacts']['visualPackage'] = {'status': 'missing', 'version': 0, 'approvedAt': None, 'updatedAt': None, 'path': None, 'inputFingerprint': None}
             elif action == 'plan':
                 plan = validate_plan(data.get('plan'), state.get('intake', {}).get('tier'))
@@ -1106,7 +1108,7 @@ class Workflow:
                 if existing_plan and plan['characters'] != existing_plan.get('characters', []):
                     raise ValueError('人物名单由故事方案生成。请通过修订故事并重新生成方案来增删人物，避免人物与旁白、分镜不一致。')
                 if plan != state.get('plan'):
-                    state.update(plan=plan, planApproved=False, artifactApproved=False, artifactStale=True)
+                    state.update(plan=plan, planApproved=False, castApproved=False, artifactApproved=False, artifactStale=True)
                 state = invalidate_visual_dependents(state)
                 state['chapterAudio'] = {}
                 state = set_artifact(state, 'soundPackage', 'missing', alignedChapters=0, totalChapters=len(plan['chapters']))
@@ -1119,17 +1121,34 @@ class Workflow:
                     raise ValueError('请先生成方案')
                 validate_plan(state['plan'], state.get('intake', {}).get('tier'))
                 state['planApproved'] = True
+                state['castApproved'] = False
                 state = set_artifact(state, 'storyPackage', 'approved', version=max(1, state['contract']['artifacts']['storyPackage'].get('version', 0)))
                 state['contract']['stage'] = 'visual'
                 if state.get('intake', {}).get('tier') == 'picture' and state.get('plan', {}).get('characters'):
                     state['visualGeneration'] = {'mode': 'concepts_pending', 'status': 'queued', 'updatedAt': time.time()}
+            elif action == 'approve-cast':
+                if not state.get('planApproved') or not isinstance(state.get('plan'), dict):
+                    raise ValueError('请先确认故事方案')
+                if state.get('intake', {}).get('tier') == 'picture':
+                    validate_picture_cast(state)
+                    visual = state['contract']['artifacts']['visualPackage']
+                    if visual.get('status') not in ('ready', 'approved'):
+                        raise ValueError('请先准备人物造型与场景设定')
+                    package = validate_visual_package(visual.get('package'), (state.get('plan') or {}).get('characters', []))
+                    validate_character_designs(package, self.folder(pid))
+                state['castApproved'] = True
+                state['contract']['stage'] = 'visual'
             elif action == 'visual':
+                if not state.get('castApproved'):
+                    raise ValueError('请先确认人物与场景')
                 validate_picture_cast(state)
                 package = validate_visual_package(data.get('visualPackage'), (state.get('plan') or {}).get('characters', []))
                 current = state['contract']['artifacts']['visualPackage']
                 state = set_artifact(state, 'visualPackage', 'ready', version=max(1, current.get('version', 0) + 1), package=package, error='')
                 state = invalidate_visual_dependents(state)
             elif action == 'visual-edit':
+                if not state.get('castApproved'):
+                    raise ValueError('请先确认人物与场景')
                 validate_picture_cast(state)
                 package = validate_visual_package(data.get('visualPackage'), (state.get('plan') or {}).get('characters', []))
                 current = state['contract']['artifacts']['visualPackage']
@@ -1162,6 +1181,7 @@ class Workflow:
                 character['designFeedback'] = feedback.strip()
                 character['designStatus'] = 'changes_requested'
                 visual.update(status='ready', package=package, approvedAt=None, updatedAt=time.time())
+                state['castApproved'] = False
                 state = invalidate_visual_dependents(state)
             elif action == 'select-character-design':
                 name = data.get('characterName')
@@ -1177,6 +1197,7 @@ class Workflow:
                 character['selectedConcept'] = image_id
                 character['designStatus'] = 'pending'
                 visual.update(status='ready', package=package, approvedAt=None, updatedAt=time.time())
+                state['castApproved'] = False
                 state = invalidate_visual_dependents(state)
             elif action == 'confirm-character-design':
                 name = data.get('characterName')
@@ -1188,8 +1209,11 @@ class Workflow:
                 validate_selected_character_concepts({'characters': [character]}, self.folder(pid))
                 character['designStatus'] = 'approved'
                 visual.update(status='ready', package=package, approvedAt=None, updatedAt=time.time())
+                state['castApproved'] = False
                 state = invalidate_visual_dependents(state)
             elif action == 'approve-visual':
+                if not state.get('castApproved'):
+                    raise ValueError('请先确认人物与场景')
                 validate_picture_cast(state)
                 visual = state['contract']['artifacts']['visualPackage']
                 # Approval is intentionally idempotent. A completed visual job
@@ -1401,6 +1425,8 @@ class Workflow:
             if kind == 'visual' and not state.get('planApproved'):
                 raise ValueError('请先确认制作方案')
             if kind == 'visual':
+                if not state.get('castApproved'):
+                    raise ValueError('请先确认人物与场景')
                 validate_picture_cast(state)
             if kind == 'storyboard':
                 if not requires_scene_sound_manifest(state):
@@ -1470,7 +1496,7 @@ class Workflow:
             if kind == 'plan':
                 state.update(planApproved=False, artifactStale=True)
             if kind == 'cast':
-                state.update(planApproved=False, artifactApproved=False, artifactStale=True)
+                state.update(planApproved=False, castApproved=False, artifactApproved=False, artifactStale=True)
                 state['contract']['artifacts']['storyPackage'].update(status='ready', version=max(1, state['contract']['artifacts']['storyPackage'].get('version', 0)))
                 state['contract']['artifacts']['visualPackage'].update(status='missing', approvedAt=None, error='人物清单更新后需要重新生成并确认视觉包。')
                 state['contract']['stage'] = 'story'

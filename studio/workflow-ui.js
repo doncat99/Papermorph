@@ -331,29 +331,11 @@ async function savePlan() {
   workflow=next;planDirty=false;renderedPlan=null;renderWorkflow();$('save-state').textContent=t('plan.saved');
 }
 function showStage(stage) {
-  // A picture-book visual package is built from the approved story cast. Do
-  // not let the stage navigation bypass that contract and show a misleading
-  // generic "Narrative subjects" placeholder.
-  const tier=workflow?.intake?.tier;
-  const characters=workflow?.plan?.characters;
-  if(stage==='cast'&&!workflow?.plan) {flowStage='plan';renderWorkflow();notify(t('cast.planRequired'),true);return;}
-  if(stage==='cast'&&workflow?.plan&&!workflow.planApproved) {flowStage='plan';renderWorkflow();notify(t('cast.storyApprovalRequired'),true);return;}
-  if(['visual','animatic','production','review','delivery'].includes(stage)) {
-    if(!workflow?.plan || !workflow.planApproved || (tier==='picture' && (!Array.isArray(characters)||!characters.length))) {
-      flowStage='cast';
-      renderWorkflow();
-      notify(t('cast.requiredBeforeVisual'),true);
-      return;
-    }
-    if(tier==='picture'&&Array.isArray(characters)&&characters.length){
-      const designs=artifactStatus('visualPackage').package?.characters||[];
-      if(designs.length!==characters.length||designs.some(item=>item.designStatus!=='approved')){flowStage='cast';renderWorkflow();notify(t('cast.confirmAllBeforeVisual'),true);return;}
-    }
-  }
-  if(['animatic','production','review','delivery'].includes(stage) && artifactStatus('visualPackage').status!=='approved') {
-    flowStage='visual';
-    renderWorkflow();
-    notify(t('visual.approvalRequiredBeforeNext'),true);
+  const order=['intake','plan','cast','visual','animatic','production','review','delivery'];
+  const gate=workflow?.stageAccess?.[stage];
+  if(!gate?.allowed) {
+    const blockedBy=gate?.blockedBy||order[Math.max(0,order.indexOf(stage)-1)];
+    notify(t('stage.locked',{stage:t(`stage.${blockedBy}`)}),true);
     return;
   }
   flowStage=stage;renderWorkflow();
@@ -1020,7 +1002,17 @@ function renderWorkflow() {
   $('runner-state').className=runner&&!runner.available?'error':'';
   $('open-editor').hidden=!project.scenes.length;
   const activeStage=flowStage==='production'&&job.kind==='plan'&&running?'plan':flowStage;
-  for(const button of document.querySelectorAll('[data-stage]')) {const active=button.dataset.stage===activeStage;button.classList.toggle('active',active);if(active)button.setAttribute('aria-current','step');else button.removeAttribute('aria-current');}
+  const stageOrder=['intake','plan','cast','visual','animatic','production','review','delivery'];
+  for(const button of document.querySelectorAll('[data-stage]')) {
+    const stage=button.dataset.stage, active=stage===activeStage;
+    const gate=workflow.stageAccess?.[stage];
+    const allowed=Boolean(gate?.allowed);
+    button.classList.toggle('active',active);button.classList.toggle('locked',!allowed);
+    button.setAttribute('aria-disabled',String(!allowed));
+    const blockedBy=gate?.blockedBy||stageOrder[Math.max(0,stageOrder.indexOf(stage)-1)];
+    button.title=allowed?'':t('stage.locked',{stage:t(`stage.${blockedBy}`)});
+    if(active)button.setAttribute('aria-current','step');else button.removeAttribute('aria-current');
+  }
   for(const panel of document.querySelectorAll('[data-panel]')) panel.hidden=panel.dataset.panel!==flowStage;
   $('source-list').replaceChildren();
   for(const source of workflow.sources) {
@@ -1228,7 +1220,7 @@ function bindWorkflow() {
   $('retry-plan').onclick=()=>flowWork(async()=>{if(workflowDirty)await saveIntake();await savePlan();await startJob('plan',$('plan-feedback').value.trim());});
   $('approve-plan').onclick=()=>flowWork(async()=>{await savePlan();await flowAction('approve-plan');showStage('cast');if(workflow.intake?.tier==='picture')await prepareStoryCharacterDesigns();});
   $('cast-back').onclick=()=>showStage('plan');
-  $('cast-confirm').onclick=()=>flowWork(async()=>{await savePlan();if(!workflow.planApproved)await flowAction('approve-plan');if(workflow.intake?.tier==='picture'&&!castDesignPackageReady()){await prepareStoryCharacterDesigns();return;}const designs=artifactStatus('visualPackage').package?.characters||[];if(workflow.intake?.tier==='picture'&&designs.some(item=>item.designStatus!=='approved'||!item.selectedConcept)){notify(t('cast.confirmAllBeforeVisual'),true);return;}showStage('visual');if(!artifactStatus('visualPackage').package)await startJob('visual');});
+  $('cast-confirm').onclick=()=>flowWork(async()=>{await savePlan();if(!workflow.planApproved)await flowAction('approve-plan');if(workflow.intake?.tier==='picture'&&!castDesignPackageReady()){await prepareStoryCharacterDesigns();return;}const designs=artifactStatus('visualPackage').package?.characters||[];if(workflow.intake?.tier==='picture'&&designs.some(item=>item.designStatus!=='approved'||!item.selectedConcept)){notify(t('cast.confirmAllBeforeVisual'),true);return;}await flowAction('approve-cast');showStage('visual');if(!artifactStatus('visualPackage').package||artifactStatus('visualPackage').status==='missing')await startJob('visual');});
   $('cast-content').addEventListener('click',event=>{if(event.target.closest('[data-retry-cast-designs]'))flowWork(async()=>{await startJob('cast-designs','','cast');});});
   $('cast-content').addEventListener('change',event=>{
     const card=event.target.closest('.cast-character-card');if(!card)return;const name=card.dataset.characterName;
