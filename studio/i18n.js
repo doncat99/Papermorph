@@ -2,6 +2,10 @@
 
 const I18N = {
   zh: {
+    'production.phase.storyboard_generating': '正在生成正式分镜（尚未开始制作）',
+    'production.phase.storyboard_validating': '正在校验分镜结构与章节覆盖',
+    'production.phase.storyboard_ready': '分镜已生成，等待编辑与确认',
+    'production.phase.storyboard_failed': '分镜生成失败，请查看错误原因',
     'brand.name': 'OntoScience', 'brand.studio': 'Studio', 'brand.product': 'OntoScience 制作流程',
     'action.selectProject': '选择项目', 'action.newProject': '新建项目', 'action.tour': '制作向导',
     'action.save': '保存', 'action.export': '导出静态书', 'state.ready': '就绪', 'state.saved': '已保存',
@@ -43,6 +47,10 @@ const I18N = {
     'locale.label': '界面语言', 'locale.zh': '中文', 'locale.en': 'English'
   },
   en: {
+    'production.phase.storyboard_generating': 'Generating the storyboard (production has not started)',
+    'production.phase.storyboard_validating': 'Validating storyboard structure and chapter coverage',
+    'production.phase.storyboard_ready': 'Storyboard ready for editing and approval',
+    'production.phase.storyboard_failed': 'Storyboard generation failed; see the error details',
     'brand.name': 'OntoScience', 'brand.studio': 'Studio', 'brand.product': 'OntoScience production flow',
     'action.selectProject': 'Select project', 'action.newProject': 'New project', 'action.tour': 'Guided tour',
     'action.save': 'Save', 'action.export': 'Export static book', 'state.ready': 'Ready', 'state.saved': 'Saved',

@@ -57,6 +57,110 @@ class WorkflowTest(unittest.TestCase):
         ]}
         self.assertEqual(len(validate_plan(plan)['chapters']), 100)
 
+    def test_storyboard_job_accepts_animatic_return_stage(self):
+        state = self.approved_plan()
+        state['intake']['tier'] = 'picture'
+        state['contract']['artifacts']['visualPackage']['status'] = 'approved'
+        self.flow.write(self.pid, state)
+        with patch.object(self.flow, 'available', return_value={'available': True}), patch('workflow.subprocess.Popen') as worker:
+            worker.return_value.wait.return_value = 0
+            started = self.flow.start(self.pid, 'storyboard', return_stage='animatic')
+        self.assertEqual(started['job']['returnStage'], 'animatic')
+        self.assertEqual(started['job']['kind'], 'storyboard')
+        self.assertEqual(started['contract']['artifacts']['storyboard']['status'], 'running')
+        self.assertTrue((self.flow.folder(self.pid) / 'jobs' / started['job']['id'] / 'snapshot.json').is_file())
+
+    def test_job_rejects_mismatched_return_stage_before_starting_worker(self):
+        self.approved_plan()
+        with patch('workflow.subprocess.Popen') as worker:
+            for kind, stage in [('storyboard', 'cast'), ('visual', 'animatic'), ('plan', 'animatic')]:
+                with self.subTest(kind=kind, stage=stage), self.assertRaisesRegex(ValueError, '任务返回阶段无效'):
+                    self.flow.start(self.pid, kind, return_stage=stage)
+            worker.assert_not_called()
+
+    def storyboard_job(self, result):
+        state = self.approved_plan(chapters=2)
+        state['intake']['tier'] = 'picture'
+        state['contract']['artifacts']['visualPackage']['status'] = 'approved'
+        self.flow.write(self.pid, state)
+        with patch.object(self.flow, 'available', return_value={'available': True}), patch('workflow.subprocess.Popen') as worker:
+            worker.return_value.wait.return_value = 0
+            started = self.flow.start(self.pid, 'storyboard', return_stage='animatic')
+        folder = self.flow.folder(self.pid) / 'jobs' / started['job']['id']
+
+        def execute(command, **kwargs):
+            self.assertIn('--output-schema', command)
+            schema = json.loads(Path(command[command.index('--output-schema') + 1]).read_text())
+            self.assertEqual(schema['required'], ['scenes'])
+            self.assertNotIn('Implement the APPROVED plan', command[-1])
+            self.assertIn('BEFORE production', command[-1])
+            brief = json.loads((folder / 'work/request.json').read_text())
+            self.assertNotIn('sources', brief)
+            self.assertFalse((folder / 'work/engine').exists())
+            self.assertFalse((folder / 'work/cast_assets.py').exists())
+            (folder / 'result.txt').write_text(json.dumps(result))
+            self.assertEqual(self.flow.read(self.pid)['job']['phase'], 'storyboard_generating')
+            return worker.return_value
+
+        with patch('workflow.subprocess.Popen', side_effect=execute), patch.object(self.flow, 'check_artifact') as check:
+            worker.return_value.poll.return_value = 0
+            self.flow.run(self.pid, started, '')
+            check.assert_not_called()
+        return self.flow.read(self.pid)
+
+    def storyboard_result(self):
+        return {'scenes': [{'chapter': index, 'sceneId': f'scene-{index}', 'title': f'Chapter {index}',
+            'lines': [{'lineId': 'line-1', 'speakerId': None, 'text': 'The water moves.'}],
+            'shots': [{'shotId': 'shot-1', 'visual': 'Water moves over a rock.',
+                       'speakerText': 'The water moves.', 'cast': [], 'set': 'River', 'props': [],
+                       'framing': 'wide', 'motion': 'static', 'transition': 'cut',
+                       'motivation': 'Establish the river.', 'start': 0, 'end': 3}]}
+            for index in (1, 2)]}
+
+    def test_storyboard_executor_saves_editable_draft_and_can_approve(self):
+        state = self.storyboard_job(self.storyboard_result())
+        self.assertEqual(state['job']['status'], 'succeeded')
+        self.assertEqual(state['job']['phase'], 'storyboard_ready')
+        self.assertEqual(state['approvedStoryboard']['status'], 'draft')
+        self.assertEqual(state['contract']['artifacts']['storyboard']['status'], 'ready')
+        self.assertIn('Water moves over a rock.', state['approvedStoryboard']['content'])
+        draft = state['approvedStoryboard']
+        draft['scenes'][0]['shots'][0]['visual'] = 'Water flows past the cottage.'
+        state = self.flow.update(self.pid, 'save-storyboard', {'storyboard': draft})
+        self.assertIn('Water flows past the cottage.', state['approvedStoryboard']['content'])
+        state = self.flow.update(self.pid, 'approve-storyboard', {})
+        self.assertEqual(state['approvedStoryboard']['status'], 'approved')
+        self.assertEqual(state['contract']['stage'], 'animatic')
+
+    def test_storyboard_executor_rejects_incomplete_chapter_coverage(self):
+        result = self.storyboard_result()
+        result['scenes'].pop()
+        state = self.storyboard_job(result)
+        self.assertEqual(state['job']['status'], 'failed')
+        self.assertIn('全部章节', state['job']['error'])
+        self.assertEqual(state['contract']['artifacts']['storyboard']['status'], 'failed')
+        self.assertFalse(state['approvedStoryboard']['scenes'])
+
+    def test_storyboard_executor_rejects_invalid_structure(self):
+        state = self.storyboard_job({'scenes': []})
+        self.assertEqual(state['job']['status'], 'failed')
+        self.assertEqual(state['job']['phase'], 'storyboard_failed')
+        self.assertFalse(state['approvedStoryboard']['scenes'])
+
+    def test_storyboard_output_schema_has_strict_required_fields(self):
+        from workflow import STORYBOARD_SCHEMA
+
+        def check(schema):
+            if schema.get('type') == 'object':
+                self.assertFalse(schema['additionalProperties'])
+                self.assertEqual(set(schema['required']), set(schema['properties']))
+                for child in schema['properties'].values():
+                    check(child)
+            if 'items' in schema:
+                check(schema['items'])
+
+        check(STORYBOARD_SCHEMA)
+
     def approved_plan(self, chapters=1):
         self.intake()
         plan = {'summary': 'A complete story package', 'chapters': [
