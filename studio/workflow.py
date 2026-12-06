@@ -106,6 +106,84 @@ def usage_totals(log_path, offset=0):
     return totals
 
 
+USAGE_KEYS = ('input_tokens', 'cached_input_tokens', 'cache_write_input_tokens',
+              'output_tokens', 'reasoning_output_tokens', 'turns')
+
+
+def usage_snapshot(receipts, log_path=None, offset=0, running=False):
+    """Project provider-reported usage without estimating missing values."""
+    totals = {key: 0 for key in USAGE_KEYS}
+    attempted = False
+    unavailable = False
+    for receipt in receipts:
+        if not isinstance(receipt, dict):
+            continue
+        attempted = True
+        values = receipt.get('usage')
+        if not isinstance(values, dict) or receipt.get('usageAvailable') is False or not values.get('turns'):
+            unavailable = True
+            continue
+        for key in USAGE_KEYS:
+            value = values.get(key, 0)
+            if isinstance(value, int) and value >= 0:
+                totals[key] += value
+    live = usage_totals(log_path, offset) if log_path else {key: 0 for key in USAGE_KEYS}
+    for key in USAGE_KEYS:
+        totals[key] += live[key]
+    if totals['turns'] and unavailable:
+        status = 'partial'
+    elif totals['turns']:
+        status = 'available'
+    elif running and (attempted or log_path):
+        status = 'pending'
+    elif attempted:
+        status = 'unavailable'
+    else:
+        status = 'not_called'
+    return {'status': status, 'usage': totals,
+            'invocations': len(receipts) + (1 if log_path else 0)}
+
+
+def read_jsonl(path):
+    records = []
+    try:
+        lines = path.read_text(encoding='utf-8').splitlines()
+    except OSError:
+        return []
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(record, dict):
+            records.append(record)
+    return records
+
+
+def usage_status(statuses):
+    """Combine observed states without hiding a provider receipt gap."""
+    states = set(statuses)
+    if 'unavailable' in states and ('available' in states or 'pending' in states):
+        return 'partial'
+    if 'pending' in states:
+        return 'pending'
+    if 'available' in states:
+        return 'available'
+    if 'unavailable' in states:
+        return 'unavailable'
+    if 'not_measured' in states:
+        return 'not_measured'
+    return 'not_called'
+
+
+def append_jsonl(path, record):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('a', encoding='utf-8') as stream:
+        stream.write(json.dumps(record, ensure_ascii=False) + '\n')
+
+
 def usage_add(left, right):
     return {key: left.get(key, 0) + right.get(key, 0) for key in left.keys() | right.keys()}
 
@@ -534,6 +612,21 @@ class Workflow:
                             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
                         except BlockingIOError:
                             continue
+                        try:
+                            active_path = job_folder / 'active-invocation.json'
+                            active = json.loads(active_path.read_text(encoding='utf-8'))
+                            attempt = active.get('attempt', 1)
+                            receipts_path = job_folder / 'invocations.jsonl'
+                            receipts = read_jsonl(receipts_path)
+                            if not any(item.get('attempt') == attempt for item in receipts):
+                                usage = usage_totals(job_folder / 'agent.log', active.get('logOffset', 0))
+                                append_jsonl(receipts_path, {'attempt': attempt,
+                                    'startedAt': active.get('startedAt', now), 'finishedAt': now,
+                                    'status': 'interrupted', 'usageAvailable': usage['turns'] > 0,
+                                    'usage': usage})
+                            active_path.unlink(missing_ok=True)
+                        except (OSError, ValueError, TypeError, AttributeError):
+                            pass
                         try:
                             pipeline_path = job_folder / 'pipeline.json'
                             pipeline = json.loads(pipeline_path.read_text(encoding='utf-8'))
@@ -1501,6 +1594,126 @@ class Workflow:
             pipeline = json.loads((path.parent / 'pipeline.json').read_text())
         except (OSError, ValueError):
             pass
+        job_folder = path.parent
+        if pipeline:
+            for step in pipeline.get('steps', []):
+                step_folder = job_folder / 'steps' / str(step.get('id', ''))
+                receipts = read_jsonl(step_folder / 'invocations.jsonl')
+                execution = {}
+                try:
+                    execution = json.loads((step_folder / 'execution.json').read_text(encoding='utf-8'))
+                except (OSError, ValueError):
+                    pass
+                live_log = step_folder / 'agent.log' if step.get('status') == 'running' and execution else None
+                step['tokenUsage'] = usage_snapshot(
+                    receipts, live_log, execution.get('logOffset', 0), step.get('status') == 'running')
+            step_totals = {key: 0 for key in USAGE_KEYS}
+            step_statuses = []
+            invocation_count = 0
+            for step in pipeline.get('steps', []):
+                summary = step.get('tokenUsage', {})
+                step_statuses.append(summary.get('status', 'not_called'))
+                invocation_count += summary.get('invocations', 0)
+                for key in USAGE_KEYS:
+                    step_totals[key] += summary.get('usage', {}).get(key, 0)
+            aggregate_status = usage_status(step_statuses)
+            pipeline['tokenUsage'] = {'status': aggregate_status, 'usage': step_totals,
+                                      'invocations': invocation_count}
+        if job.get('kind') in ('produce', 'revise', 'continue') and pipeline:
+            token_usage = pipeline.get('tokenUsage')
+        elif job.get('kind') == 'cast-designs':
+            token_usage = {'status': 'not_measured', 'usage': {key: 0 for key in USAGE_KEYS}, 'invocations': 0}
+        else:
+            receipts = read_jsonl(job_folder / 'invocations.jsonl')
+            active_invocation = {}
+            try:
+                active_invocation = json.loads((job_folder / 'active-invocation.json').read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                pass
+            live_log = job_folder / 'agent.log' if job.get('status') == 'running' and active_invocation else None
+            token_usage = usage_snapshot(receipts, live_log, active_invocation.get('logOffset', 0),
+                                         job.get('status') == 'running')
+        workflow_usage = {}
+        job_roots = sorted((self.folder(pid) / 'jobs').iterdir()) if (self.folder(pid) / 'jobs').is_dir() else []
+        for task_folder in job_roots:
+            if not task_folder.is_dir():
+                continue
+            try:
+                task_state = json.loads((task_folder / 'snapshot.json').read_text(encoding='utf-8'))
+                task_kind = task_state.get('job', {}).get('kind')
+            except (OSError, ValueError, AttributeError):
+                continue
+            stage_id = task_kind
+            if not stage_id:
+                continue
+            task_steps = None
+            if task_folder == job_folder:
+                summary = token_usage
+                if stage_id in ('produce', 'revise', 'continue') and pipeline:
+                    task_steps = pipeline.get('steps', [])
+            elif stage_id in ('produce', 'revise', 'continue'):
+                task_pipeline = {}
+                try:
+                    task_pipeline = json.loads((task_folder / 'pipeline.json').read_text(encoding='utf-8'))
+                except (OSError, ValueError):
+                    pass
+                task_steps = task_pipeline.get('steps', [])
+                task_totals = {key: 0 for key in USAGE_KEYS}
+                task_summaries = []
+                for task_step in task_steps:
+                    step_folder = task_folder / 'steps' / str(task_step.get('id', ''))
+                    step_usage = usage_snapshot(read_jsonl(step_folder / 'invocations.jsonl'))
+                    if step_usage['status'] == 'not_called':
+                        step_usage = usage_snapshot([], step_folder / 'agent.log')
+                    task_step['tokenUsage'] = step_usage
+                    task_summaries.append(step_usage)
+                    for key in USAGE_KEYS:
+                        task_totals[key] += step_usage['usage'][key]
+                task_statuses = {item['status'] for item in task_summaries}
+                task_status = usage_status(task_statuses)
+                summary = {'status': task_status, 'usage': task_totals, 'invocations': 0}
+            elif stage_id == 'cast-designs':
+                summary = {'status': 'not_measured', 'usage': {key: 0 for key in USAGE_KEYS}, 'invocations': 0}
+            else:
+                task_receipts = read_jsonl(task_folder / 'invocations.jsonl')
+                task_live = None
+                if not task_receipts:
+                    task_live = task_folder / 'agent.log'
+                summary = usage_snapshot(task_receipts, task_live)
+            aggregate = workflow_usage.setdefault(stage_id, {'status': 'not_called',
+                'usage': {key: 0 for key in USAGE_KEYS}, 'runs': 0, 'steps': [], '_statuses': []})
+            aggregate['runs'] += 1
+            aggregate['_statuses'].append(summary.get('status', 'not_called'))
+            for key in USAGE_KEYS:
+                aggregate['usage'][key] += summary.get('usage', {}).get(key, 0)
+            aggregate['status'] = usage_status(aggregate['_statuses'])
+            if task_steps:
+                aggregate['steps'].extend({'id': step.get('id'), 'chapter': step.get('chapter'),
+                                           'phase': step.get('phase') or step.get('label'),
+                                           'status': step.get('status'),
+                                           'tokenUsage': step.get('tokenUsage') or
+                                               usage_snapshot(read_jsonl(task_folder / 'steps' / str(step.get('id', '')) / 'invocations.jsonl'))}
+                                          for step in task_steps)
+        for aggregate in workflow_usage.values():
+            aggregate.pop('_statuses', None)
+        # Scene narration uses Edge TTS or Kokoro outside Codex. Keep it visible
+        # in the stage ledger, but never convert provider calls into guessed tokens.
+        storyboard = state.get('approvedStoryboard')
+        if isinstance(storyboard, dict) and isinstance(storyboard.get('content'), str):
+            fingerprint = hashlib.sha256(storyboard['content'].encode('utf-8')).hexdigest()
+            if storyboard.get('fingerprint') == fingerprint:
+                status_path = self.folder(pid) / 'narration' / 'scenes' / '.status' / f'{fingerprint}.json'
+                try:
+                    audio_records = json.loads(status_path.read_text(encoding='utf-8'))
+                except (OSError, ValueError):
+                    audio_records = {}
+                if isinstance(audio_records, dict) and audio_records:
+                    audio_records = [record for record in audio_records.values() if isinstance(record, dict)]
+                    workflow_usage['audio'] = {
+                        'status': 'not_measured', 'usage': {key: 0 for key in USAGE_KEYS},
+                        'runs': len(audio_records),
+                        'detail': f"{sum(record.get('status') == 'complete' for record in audio_records)} / {len(storyboard.get('scenes') or [])} scenes have audio",
+                    }
         phase = job.get('kind') or 'working'
         if pipeline:
             active_ids = set(pipeline.get('activeSteps') or [pipeline.get('activeStep')])
@@ -1535,6 +1748,8 @@ class Workflow:
         return {
             'phase': phase,
             'pipeline': pipeline,
+            'tokenUsage': token_usage,
+            'workflowUsage': workflow_usage,
             'startedAt': started,
             'lastActivityAt': last_activity,
             'finishedAt': finished,
@@ -2039,6 +2254,15 @@ class Workflow:
             deadline = time.monotonic() + 1800
             retry_count = 0
             code = 0
+            receipts_path = folder / 'invocations.jsonl'
+
+            def record_job_invocation(attempt, offset, started_at, return_code, status):
+                usage = usage_totals(folder / 'agent.log', offset)
+                append_jsonl(receipts_path, {'attempt': attempt, 'startedAt': started_at,
+                    'finishedAt': time.time(), 'status': status, 'returnCode': return_code,
+                    'usageAvailable': usage['turns'] > 0, 'usage': usage})
+                (folder / 'active-invocation.json').unlink(missing_ok=True)
+
             while True:
                 with (folder / 'agent.log').open('a' if retry_count else 'w', encoding='utf-8') as log:
                     if retry_count:
@@ -2049,7 +2273,12 @@ class Workflow:
                         if current_job['id'] != job['id'] or current_job['status'] != 'running':
                             return
                         env = {**os.environ, 'UV_CACHE_DIR': str(cache / 'uv'), 'HF_HOME': str(cache / 'huggingface')}
+                        log.flush()
+                        log_offset = log.tell()
+                        invocation_started = time.time()
                         process = subprocess.Popen(cmd + [prompt], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, env=env)
+                        atomic_json(folder / 'active-invocation.json', {'attempt': retry_count + 1,
+                                    'logOffset': log_offset, 'startedAt': invocation_started})
                         self.processes[pid] = process
                     while process.poll() is None and self.read(pid)['job'].get('status') == 'running' and time.monotonic() < deadline:
                         time.sleep(1)
@@ -2060,11 +2289,15 @@ class Workflow:
                         except subprocess.TimeoutExpired:
                             os.killpg(process.pid, signal.SIGKILL)
                             process.wait()
+                        record_job_invocation(retry_count + 1, log_offset, invocation_started,
+                                              process.returncode, 'interrupted')
                         if self.read(pid)['job'].get('status') != 'running':
                             return
                         job['failureCode'] = 'execution_timeout'
                         raise ValueError('制作任务达到 30 分钟执行上限，已停止；不是验收失败。已有文件和原样片均已保留。可重试任务；后续章节重试无需重复确认原样片。')
                     code = process.wait()
+                    record_job_invocation(retry_count + 1, log_offset, invocation_started, code,
+                                          'succeeded' if not code else 'failed')
                 if not code:
                     break
                 log_text = (folder / 'agent.log').read_text(encoding='utf-8', errors='replace')

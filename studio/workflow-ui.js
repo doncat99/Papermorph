@@ -980,6 +980,17 @@ function renderWorkflow() {
   $('context-status').textContent=(job.kind?t('job.'+job.kind)+' · ':'')+t(jobLabels[job.status]||'job.notStarted');
   const activityElement=$('context-activity'), errorElement=$('context-error');
   const age=value=>{const seconds=Math.max(0,Math.floor(value||0));return seconds<60?`${seconds}s`:`${Math.floor(seconds/60)}m ${seconds%60}s`;};
+  const usageLabel=summary=>{
+    const status=summary?.status||'unknown';
+    if(status==='available'||status==='partial') {
+      const values=summary.usage||{}, number=value=>new Intl.NumberFormat().format(value||0);
+      const totals=t('production.usageAvailable',{input:number(values.input_tokens),cached:number(values.cached_input_tokens),
+        output:number(values.output_tokens),reasoning:number(values.reasoning_output_tokens),turns:number(values.turns||0)});
+      const cacheWrite=values.cache_write_input_tokens?` · ${t('production.usageCacheWrite',{count:number(values.cache_write_input_tokens)})}`:'';
+      return `${totals}${cacheWrite}${status==='partial'?' · '+t('production.usagePartial'):''}`;
+    }
+    return t(`production.usage${({pending:'Pending',unavailable:'Unavailable',not_called:'NotCalled',not_measured:'NotMeasured',not_started:'NotStarted'})[status]||'Unknown'}`);
+  };
   const activity=jobActivity||{};
   const elapsed=activity.elapsedSeconds??(job.started?Math.max(0,Math.floor(Date.now()/1000-job.started)):0);
   const taskPhase={plan:'plan',cast:'cast',visual:'visual',produce:'production',revise:'production',continue:'production',verify:'verify'}[job.kind]||'working';
@@ -1044,10 +1055,41 @@ function renderWorkflow() {
     const item=document.createElement('li');
     const label=t(`production.phase.${step.phase||step.label}`);
     const resumed=step.resumeMode==='session'?'production.sessionResume':step.resumeMode==='files'?'production.fileResume':'';
-    item.textContent=(step.chapter?t('production.chapter',{number:step.chapter})+' · ':'')+label+' · '+t(`production.state.${step.status}`)+(step.reusedFrom?' · '+t('production.reused'):resumed?' · '+t(resumed):'');
+    const heading=document.createElement('span');
+    heading.textContent=(step.chapter?t('production.chapter',{number:step.chapter})+' · ':'')+label+' · '+t(`production.state.${step.status}`)+(step.reusedFrom?' · '+t('production.reused'):resumed?' · '+t(resumed):'');
+    const tokens=document.createElement('small');
+    tokens.className='production-step-usage';
+    tokens.textContent=usageLabel(step.tokenUsage);
+    item.append(heading,tokens);
     item.dataset.state=step.status==='succeeded'?'done':step.status==='running'?'active':'failed';
     if(step.status==='running') item.setAttribute('aria-current','step');
     stepList.append(item);
+  }
+  const usageBox=$('production-usage'), usageSummary=jobActivity?.tokenUsage;
+  usageBox.hidden=!job.id||!usageSummary;
+  if(!usageBox.hidden) usageBox.textContent=`${t('production.usageTitle')} · ${usageLabel(usageSummary)}`;
+  const workflowBreakdown=$('usage-breakdown'), workflowUsageList=$('workflow-usage-steps');
+  const workflowStages=['plan','cast','cast-designs','visual','storyboard','produce','revise','continue','audio','verify'];
+  workflowUsageList.replaceChildren();
+  workflowBreakdown.hidden=!job.id;
+  for(const stage of workflowStages) {
+    const summary=jobActivity?.workflowUsage?.[stage]||{status:stage==='audio'?'not_started':'not_called',usage:{},runs:0};
+    const item=document.createElement('li'), name=document.createElement('span'), value=document.createElement('span');
+    name.textContent=t(`production.usageStage.${stage}`);
+    value.textContent=`${usageLabel(summary)}${summary.detail?' · '+summary.detail:''}${summary.runs>1?' · '+t('production.usageRuns',{count:summary.runs}):''}`;
+    item.append(name,value);
+    item.dataset.usageStatus=summary.status;
+    workflowUsageList.append(item);
+    if(['produce','revise','continue'].includes(stage)&&summary.steps?.length) for(const step of summary.steps) {
+      const detail=document.createElement('li'), detailName=document.createElement('span'), detailValue=document.createElement('span');
+      const stepLabel=t(`production.phase.${step.phase||'working'}`);
+      detailName.textContent=(step.chapter?t('production.chapter',{number:step.chapter})+' · ':'')+stepLabel;
+      detailValue.textContent=usageLabel(step.tokenUsage);
+      detail.append(detailName,detailValue);
+      detail.dataset.usageStatus=step.tokenUsage?.status||'not_called';
+      detail.className='usage-breakdown-step';
+      workflowUsageList.append(detail);
+    }
   }
   const activityBox=$('production-activity');
   const tracksProduction=['produce','revise','continue'].includes(job.kind);

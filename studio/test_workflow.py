@@ -429,6 +429,75 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(activity['pipeline']['completedChapters'], [1])
         self.assertEqual(activity['pipeline']['totalChapters'], 6)
 
+    def test_activity_projects_per_step_reported_usage_and_live_usage_once(self):
+        self.production_ready_state('usage-steps')
+        folder = self.flow.folder(self.pid) / 'jobs/usage-steps'
+        finished = folder / 'steps' / 'shared-design'
+        live = folder / 'steps' / 'scene-01'
+        (finished / 'work').mkdir(parents=True)
+        (live / 'work').mkdir(parents=True)
+        atomic_json(folder / 'pipeline.json', {'activeStep': 'scene-01', 'activeSteps': ['scene-01'], 'steps': [
+            {'id': 'shared-design', 'phase': 'shared_design', 'status': 'succeeded'},
+            {'id': 'scene-01', 'phase': 'chapter', 'status': 'running'}]})
+        (finished / 'invocations.jsonl').write_text(json.dumps({'usage': {'input_tokens': 100,
+            'cached_input_tokens': 60, 'output_tokens': 12, 'turns': 1}}) + '\n')
+        atomic_json(live / 'execution.json', {'attempt': 1, 'logOffset': 0})
+        (live / 'agent.log').write_text(json.dumps({'type': 'turn.completed', 'usage': {
+            'input_tokens': 30, 'cached_input_tokens': 10, 'output_tokens': 4}}) + '\n')
+
+        activity = self.flow.activity(self.pid)
+
+        by_id = {step['id']: step['tokenUsage'] for step in activity['pipeline']['steps']}
+        self.assertEqual(by_id['shared-design']['status'], 'available')
+        self.assertEqual(by_id['shared-design']['usage']['input_tokens'], 100)
+        self.assertEqual(by_id['scene-01']['status'], 'available')
+        self.assertEqual(by_id['scene-01']['usage']['input_tokens'], 30)
+        self.assertEqual(activity['tokenUsage']['usage']['input_tokens'], 130)
+        self.assertEqual(activity['tokenUsage']['invocations'], 2)
+
+    def test_activity_distinguishes_missing_usage_from_no_model_call(self):
+        state = self.production_ready_state('usage-status', kind='plan')
+        state['job'].update(status='failed', finished=time.time())
+        self.flow.write(self.pid, state)
+        folder = self.flow.folder(self.pid) / 'jobs/usage-status'
+        folder.mkdir(parents=True)
+        (folder / 'invocations.jsonl').write_text(json.dumps({'status': 'failed', 'usageAvailable': False,
+            'usage': {'input_tokens': 0, 'cached_input_tokens': 0, 'output_tokens': 0, 'turns': 0}}) + '\n')
+
+        activity = self.flow.activity(self.pid)
+
+        self.assertEqual(activity['tokenUsage']['status'], 'unavailable')
+
+        folder = self.flow.folder(self.pid) / 'jobs/usage-status'
+        (folder / 'invocations.jsonl').write_text('\n'.join([
+            json.dumps({'status': 'succeeded', 'usage': {'input_tokens': 20, 'cached_input_tokens': 5,
+                'output_tokens': 3, 'turns': 1}}),
+            json.dumps({'status': 'failed', 'error': 'provider omitted usage'}),
+        ]) + '\n')
+        activity = self.flow.activity(self.pid)
+        self.assertEqual(activity['tokenUsage']['status'], 'partial')
+        self.assertEqual(activity['tokenUsage']['usage']['input_tokens'], 20)
+
+    def test_activity_keeps_revision_and_scene_audio_as_separate_stages(self):
+        state = self.production_ready_state('usage-stage-ledger', kind='revise')
+        folder = self.flow.folder(self.pid) / 'jobs/usage-stage-ledger'
+        pipeline = {'activeStep': None, 'steps': []}
+        atomic_json(folder / 'pipeline.json', pipeline)
+        atomic_json(folder / 'snapshot.json', state)
+        storyboard_content = json.dumps({'scenes': [{'chapter': 1, 'sceneId': 'scene-1'}]})
+        fingerprint = __import__('hashlib').sha256(storyboard_content.encode()).hexdigest()
+        state['approvedStoryboard'] = {'content': storyboard_content, 'fingerprint': fingerprint,
+                                       'scenes': [{'chapter': 1, 'sceneId': 'scene-1'}]}
+        self.flow.write(self.pid, state)
+        status_path = self.flow.folder(self.pid) / 'narration/scenes/.status' / f'{fingerprint}.json'
+        atomic_json(status_path, {'1:scene-1': {'status': 'complete', 'stage': 'complete'}})
+
+        activity = self.flow.activity(self.pid)
+
+        self.assertEqual(activity['workflowUsage']['revise']['status'], 'not_called')
+        self.assertEqual(activity['workflowUsage']['audio']['status'], 'not_measured')
+        self.assertIn('1 / 1', activity['workflowUsage']['audio']['detail'])
+
     def test_activity_exposes_cast_phase_and_failed_terminal_state(self):
         state = self.production_ready_state('failed-cast-job', kind='cast')
         state['job'].update(status='failed', started=time.time() - 9, finished=time.time(), error='Agent returned invalid cast data')
