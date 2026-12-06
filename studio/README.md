@@ -21,7 +21,7 @@ Requirements: Python 3.9+, Node (static checks), `uv`, `ffmpeg`/`ffprobe`, Chrom
 5. Production must pass Papermorph static checks, native `check.py` in Chromium and Firefox, and supplemental Studio safety checks before it can succeed. For beat-based books the host also runs upstream `strip.py`, `shot.py --cuts`, `still.py --hold-cam`, `playlog.py` and `perf.py` unchanged. Their logs, continuous-frame strips, cut sheets, sound/caption playback frames and performance reports are saved under `native-review/chNN/` and supplied to the independent director. Still stretches are review evidence, not automatic artistic failures. Missing browsers or tool timeouts fail explicitly without asking a production model to repair the environment. The browser check loads desktop and mobile pages, runs each engine beat, checks the baked set manifest, narration timing/clips, language, placeholder text, script/resource failures and horizontal overflow. Evidence is saved as `runtime-check.json` beside the job logs. Browser unavailability fails the job. **重新验收已有文件** reruns checks without invoking the model when the saved request still matches the approved direction and plan.
 6. Review the actual book in a sandboxed iframe. Submit feedback for revision, or confirm the artifact and export its exact static directory as ZIP. Approval and export compare a SHA256 fingerprint of the current book against the verified book; edits invalidate acceptance. For a multi-chapter plan, confirming the pilot enables **按方案制作其余章节**. Only the current confirmed artifact is exportable. Unzip and serve over HTTP, for example `python3 -m http.server 9000 -d <directory>`.
 
-The first production job makes one pilot chapter. Its duration follows the source, tier and approved plan; there is no studio-wide 60-second limit. Production is a host-owned serial pipeline, not a single full-book model invocation. Each chapter is separately planned, authored, and checked. The browser and scene baking run on the host, never by probing browsers in the model sandbox. The host check prevents known broken outputs from being accepted but is not an artistic review, a full listening test, or a proof of every animation frame. Generation quality depends on the configured agent and its available tools. There is no cloud collaboration or studio account system.
+The first production job makes one pilot chapter. Its duration follows the source, tier and approved plan; there is no studio-wide 60-second limit. Production is a host-owned pipeline, not a single full-book model invocation. Picture books use one isolated worker per scene with bounded concurrency, then assemble scenes before episode-wide acceptance and review; other tiers use their declared adapter unit. The browser and scene baking run on the host, never by probing browsers in the model sandbox. The host check prevents known broken outputs from being accepted but is not an artistic review, a full listening test, or a proof of every animation frame. Generation quality depends on the configured agent and its available tools. There is no cloud collaboration or studio account system.
 
 ## Upstream capability mapping
 
@@ -37,7 +37,7 @@ The six format values are defined in `.claude/skills/papermorph/SKILL.md` under 
 | Static delivery | Sandbox preview, host checks, ZIP of generated static directory | Real sample verified |
 | MP4/SRT, SCORM/item banks/citations | Delivery page invokes the original Papermorph exporters and records per-format status in `manifest.json` | MP4/SRT require `uv`, Playwright, Chromium, numpy and ffmpeg; item bank is `not_applicable` when the approved book has no native item-bank source |
 | Paid images, ElevenLabs, generated video | Original adapters remain in the Skill | Studio jobs prohibit paid calls; provider/budget/quote controls not implemented |
-| Per-step models and parallel teams | Runner uses configured Codex model, sequential execution | No per-role model selector or parallel scheduler |
+| Per-step models and parallel teams | Picture-book scenes run in isolated bounded workers; other tiers use their adapter unit | No per-role model selector; concurrency is capped by `PAPERMORPH_MAX_WORKERS` |
 | Blender assets, frame annotations | Available in upstream references | No dedicated Studio controls or acceptance run |
 
 Free form requests reach the planning agent but do not replace missing adapter implementations or acceptance checks.
@@ -107,8 +107,9 @@ After full technical acceptance, a separate director invocation inspects sampled
 beat screenshots and the approved story/visual contract. Findings are displayed
 with the candidate report; blocking findings prevent approval and export and can
 be addressed through the existing image/text revision flow. Sampled screenshots
-are not exhaustive frame-by-frame or listening evidence. All six tiers use this
-scheduler; scroll/explore increment and recheck their single page per chapter,
-while the other tiers accept individual `chNN` pages. Selected artwork is validated independently of acting. No requirement forces every
+are not exhaustive frame-by-frame or listening evidence. Picture books use the
+scene scheduler; scroll/explore increment and recheck their single page per
+chapter, while the other tiers retain their declared adapter unit. Selected artwork is validated independently of acting. No requirement forces every
 character or body part to move in each chapter; the director judges actions against
-the storyboard using the native review evidence. Repairs rerun full chapter checks.
+the storyboard using the native review evidence. Scene repairs rerun affected
+scene evidence first, followed by the necessary assembled acceptance checks.

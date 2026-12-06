@@ -15,6 +15,7 @@ STAGES = (
     "understanding",
     "story",
     "visual",
+    "storyboard",
     "animatic",
     "production",
     "review",
@@ -34,6 +35,7 @@ def new_contract():
             "understanding": blank_artifact(),
             "storyPackage": blank_artifact(),
             "visualPackage": blank_artifact(),
+            "storyboard": blank_artifact(),
             "soundPackage": blank_artifact(),
             "animatic": blank_artifact(),
             "productionManifest": blank_artifact(),
@@ -125,7 +127,7 @@ def validate(contract):
     artifacts = contract.get("artifacts")
     if not isinstance(artifacts, dict):
         raise ValueError("Workflow artefacts must be an object")
-    required = ("understanding", "storyPackage", "visualPackage", "soundPackage", "animatic", "productionManifest", "technicalReview", "directorReview", "revisionFindings", "delivery")
+    required = ("understanding", "storyPackage", "visualPackage", "storyboard", "soundPackage", "animatic", "productionManifest", "technicalReview", "directorReview", "revisionFindings", "delivery")
     if any(key not in artifacts for key in required):
         raise ValueError("Workflow artefacts are incomplete")
     return contract
@@ -213,7 +215,8 @@ def can_enter(stage, contract):
     required = {
         "story": ("understanding", ("pending", "ready", "approved")),
         "visual": ("storyPackage", ("approved",)),
-        "animatic": ("visualPackage", ("approved",)),
+        "storyboard": ("visualPackage", ("approved",)),
+        "animatic": ("storyboard", ("approved",)),
         "production": ("animatic", ("approved",)),
         "review": ("productionManifest", ("ready", "passed")),
         "delivery": ("directorReview", ("approved",)),

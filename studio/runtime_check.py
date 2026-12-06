@@ -74,9 +74,11 @@ class StaticBook(SimpleHTTPRequestHandler):
         self.send_error(404)
 
 
-async def check(book, report, tier, language, cast_bindings=None, chapter=None, native_review=False):
+async def check(book, report, tier, language, cast_bindings=None, chapter=None, native_review=False, skip_perf=False, scene=None, native_only=False, contract_hash=None, episode_only=False):
     from playwright.async_api import async_playwright
-    evidence = {'version': 1, 'passed': False, 'errors': [], 'failures': [], 'pages': [], 'beats': [], 'timelines': []}
+    evidence = {'version': 1, 'passed': False, 'errors': [], 'failures': [], 'pages': [], 'beats': [], 'timelines': [],
+                'scope': 'scene' if native_only else ('chapter' if chapter else 'book'),
+                'chapter': chapter, 'scene': scene, 'contractHash': contract_hash}
     report.parent.mkdir(parents=True, exist_ok=True)
     httpd = ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(StaticBook, directory=str(book)))
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -87,6 +89,33 @@ async def check(book, report, tier, language, cast_bindings=None, chapter=None, 
     cast_samples = {rig: {} for rig in cast_bindings}
     native_chapters = []
     try:
+        if scene and not native_only:
+            raise ValueError('--scene is worker-scoped and requires --native-only; assembled chapter gates run without --scene')
+        if native_only:
+            if not chapter or not scene or not native_review:
+                raise ValueError('--native-only requires --chapter, --scene and --native-review')
+            from native_review import run_review
+            receipts = await asyncio.to_thread(
+                run_review, base, [(chapter, [scene], 0)], report.parent / 'native-review',
+                False, scene, False, tier=tier, book=book)
+            evidence['nativeReview'] = receipts
+            from native_review import tool_fingerprint
+            evidence['nativeToolFingerprint'] = tool_fingerprint()
+            for receipt in receipts:
+                if not receipt['passed']:
+                    errors.append(f"Papermorph native {receipt['tool']} failed: {chapter}/{scene} (see {receipt['log']})")
+                    evidence['failures'].append({
+                        'failureId': f"native:{chapter}:{scene}:{receipt['tool']}",
+                        'ruleId': 'papermorph.native-' + receipt['failureKind'],
+                        'chapter': chapter, 'scene': scene, 'tool': receipt['tool'],
+                        'actual': receipt['diagnostic'], 'relatedFiles': [receipt['log']],
+                        'expected': 'Native scene tool must complete successfully; artistic findings require director review',
+                    })
+            if any(receipt.get('scope') != 'scene' or receipt.get('chapter') != chapter
+                   or receipt.get('scene') != scene for receipt in receipts):
+                errors.append(f'Native scene evidence escaped its declared scope: {chapter}/{scene}')
+            evidence['passed'] = not errors
+            return evidence
         async with async_playwright() as pw:
             browser = await pw.chromium.launch(args=['--autoplay-policy=no-user-gesture-required'])
             context = await browser.new_context(viewport={'width': 1280, 'height': 900}, service_workers='block', accept_downloads=False)
@@ -142,8 +171,12 @@ async def check(book, report, tier, language, cast_bindings=None, chapter=None, 
                     chapter_language = await page.evaluate('typeof CHAPTER === "object" ? CHAPTER.language : null')
                     if chapter_language != language:
                         errors.append('Chapter language differs from request: ' + relative)
-                    beats = await page.evaluate('BEATS.map(b=>({id:b.id,pre:b.pre||0,timing:TIMINGS[b.id]}))')
-                    if not beats:
+                    beats = await page.evaluate('BEATS.map((b,index)=>({id:b.id,index,pre:b.pre||0,timing:TIMINGS[b.id]}))')
+                    if scene:
+                        beats = [beat for beat in beats if beat['id'] == scene]
+                        if not beats:
+                            errors.append('Scene does not exist in chapter: ' + relative + ':' + scene)
+                    if not beats and not scene:
                         errors.append('No beats: ' + relative)
                     # The scene generator must supply the baked manifest consumed by paperCam.
                     manifest = await page.evaluate('typeof paperCam === "function" ? (typeof SETS === "undefined" ? false : Object.values(SETS).every(s=>Array.isArray(s)&&s.length&&s.every(l=>typeof l.name==="string"&&Number.isFinite(l.k)&&Array.isArray(l.box)&&l.box.length===4&&l.box.every(Number.isFinite)))) : true')
@@ -152,6 +185,7 @@ async def check(book, report, tier, language, cast_bindings=None, chapter=None, 
                     native_chapters.append((path.parent.name, [b['id'] for b in beats],
                                             sum((b.get('timing') or {}).get('dur', 0) + b['pre'] for b in beats)))
                     for i, beat in enumerate(beats):
+                        i = beat['index']
                         timing = beat.get('timing') or {}
                         if not timing.get('silent') and (not timing.get('cues') or timing.get('dur', 0) <= 0):
                             errors.append('Missing narration timing/captions: ' + relative + ':' + beat['id'])
@@ -200,7 +234,7 @@ async def check(book, report, tier, language, cast_bindings=None, chapter=None, 
                             duration['beat'] = beat['id']
                             evidence['timelines'].append(duration)
                         evidence['beats'].append(relative + ':' + beat['id'])
-                    if beats:
+                    if beats and not scene:
                         await page.evaluate('()=>{seek(0,false);P.t=Math.min(P.end,1.5);evalTo(P.t)}')
                         stage = page.locator('#stage')
                         if not await stage.count() or not await stage.is_visible():
@@ -216,36 +250,26 @@ async def check(book, report, tier, language, cast_bindings=None, chapter=None, 
                             errors.append('Chapter playback did not start: ' + relative)
                         if playback['audio'] and playback['audio']['error']:
                             errors.append('Narration playback error: ' + relative)
-                elif tier == 'scroll':
-                    height = await page.evaluate('document.documentElement.scrollHeight')
-                    for y in range(0, height, 600):
-                        await page.evaluate('y=>scrollTo(0,y)', y)
-                        await page.wait_for_timeout(100)
-                elif tier == 'explore':
-                    # The upstream checker drives the map's cards, people, years and narration.
-                    import sys
-                    scripts = Path(__file__).resolve().parent.parent / '.claude/skills/papermorph/scripts'
-                    sys.path.insert(0, str(scripts))
-                    from explore import play_year
-                    if await page.evaluate('!!window.MAP'):
-                        await page.locator('#begin').click()
-                        first, last = await page.evaluate('[MAP.first,MAP.last]')
-                        for year in range(first, last + 1):
-                            if year != first:
-                                await page.evaluate('MAP.go(1)')
-                            await play_year(page)
-                await load(relative, {'width': 390, 'height': 844})
-                await page.screenshot(path=str(report.parent / (relative.replace('/', '-') + '-mobile.png')))
+                if not scene and not native_only:
+                    await load(relative, {'width': 390, 'height': 844})
+                    await page.screenshot(path=str(report.parent / (relative.replace('/', '-') + '-mobile.png')))
             await context.close()
             await browser.close()
         # Sampled visibility is evidence, not a proxy for acting quality or a completeness gate.
         evidence['cast'] = {rig: {'parts': samples, 'concept': cast_bindings[rig]['concept']}
                             for rig, samples in cast_samples.items()}
         evidence['failures'].extend(structured_runtime_failures(errors, chapter))
-        if native_review and native_chapters:
+        if native_review and (native_chapters or tier in ('scroll', 'explore')):
+            # This is the coordinator path: no scene argument is allowed here,
+            # so chapter gates and the single episode perf pass cannot be
+            # accidentally repeated by each scene worker.
             from native_review import run_review
-            receipts = await asyncio.to_thread(run_review, base, native_chapters, report.parent / 'native-review')
+            receipts = await asyncio.to_thread(
+                run_review, base, native_chapters, report.parent / 'native-review',
+                not skip_perf, None, episode_only, tier=tier, book=book)
             evidence['nativeReview'] = receipts
+            from native_review import tool_fingerprint
+            evidence['nativeToolFingerprint'] = tool_fingerprint()
             for receipt in receipts:
                 if receipt['passed']:
                     continue
@@ -277,8 +301,13 @@ if __name__ == '__main__':
     parser.add_argument('--cast-bindings', type=Path)
     parser.add_argument('--chapter', choices=[f'ch{i:02d}' for i in range(1, 101)])
     parser.add_argument('--native-review', action='store_true', help='Collect upstream dual-browser, motion, sound and performance evidence')
+    parser.add_argument('--skip-perf', action='store_true', help='Skip performance profiling for chapter-scoped checks')
+    parser.add_argument('--scene', help='Scope native evidence to one owned scene/beat')
+    parser.add_argument('--native-only', action='store_true', help='Run one scene native evidence pass without chapter-wide host gates')
+    parser.add_argument('--contract-hash', help='Immutable worker contract fingerprint attached to native evidence')
+    parser.add_argument('--episode-only', action='store_true', help='Run assembled chapter check and performance profile only; scene evidence belongs to scene workers')
     args = parser.parse_args()
     bindings = json.loads(args.cast_bindings.read_text()) if args.cast_bindings else None
-    result = asyncio.run(check(args.book.resolve(), args.report, args.tier, args.language, bindings, args.chapter, args.native_review))
+    result = asyncio.run(check(args.book.resolve(), args.report, args.tier, args.language, bindings, args.chapter, args.native_review, args.skip_perf, args.scene, args.native_only, args.contract_hash, args.episode_only))
     print(json.dumps(result, ensure_ascii=False))
     raise SystemExit(0 if result['passed'] else 1)

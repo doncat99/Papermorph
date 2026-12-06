@@ -47,6 +47,49 @@ from character_concepts import concept_mime, concept_path, generate_character_co
 STORE = ProjectStore(Path.home() / '.papermorph-studio' / 'projects')
 FLOW = Workflow(STORE)
 UPLOAD = re.compile(r'^[0-9a-f]{24}\.(?:png|jpg|jpeg|webp|mp3|wav|m4a)$')
+_SCENE_AUDIO_LOCKS = {}
+_SCENE_AUDIO_LOCKS_GUARD = threading.Lock()
+_SCENE_AUDIO_STATUS_LOCK = threading.RLock()
+
+
+def _scene_audio_lock(project_id, fingerprint, scene_key):
+    key = (project_id, fingerprint, scene_key)
+    with _SCENE_AUDIO_LOCKS_GUARD:
+        return _SCENE_AUDIO_LOCKS.setdefault(key, threading.Lock())
+
+
+def _scene_audio_progress(project_id, state):
+    storyboard = state.get('approvedStoryboard')
+    if not isinstance(storyboard, dict) or not isinstance(storyboard.get('scenes'), list):
+        return {'status': 'missing', 'storyboardFingerprint': None, 'completed': 0, 'total': 0, 'scenes': []}
+    fingerprint = hashlib.sha256(str(storyboard.get('content', '')).encode('utf-8')).hexdigest()
+    if storyboard.get('fingerprint') != fingerprint or not (storyboard.get('approvedAt') or storyboard.get('status') == 'approved'):
+        return {'status': 'blocked', 'storyboardFingerprint': fingerprint, 'completed': 0,
+                'total': len(storyboard['scenes']), 'scenes': [], 'error': '正式分镜尚未批准或已变化'}
+    records = _load_scene_audio_status(project_id, fingerprint)
+    scenes = []
+    for scene in storyboard['scenes']:
+        if not isinstance(scene, dict):
+            continue
+        key = f"{scene.get('chapter')}:{scene.get('sceneId')}"
+        record = records.get(key) if isinstance(records.get(key), dict) else {}
+        scenes.append({'chapter': scene.get('chapter'), 'sceneId': scene.get('sceneId'),
+                       'title': scene.get('title', ''), 'status': record.get('status', 'pending'),
+                       'stage': record.get('stage', ''), 'completedLines': record.get('completedLines', 0),
+                       'totalLines': record.get('totalLines', len(scene.get('lines') or [])),
+                       'error': record.get('error', ''), 'duration': record.get('duration'),
+                       'audio': record.get('audio'), 'timing': record.get('timing'),
+                       'updatedAt': record.get('updatedAt')})
+    completed = sum(item['status'] == 'complete' for item in scenes)
+    failed = sum(item['status'] == 'failed' for item in scenes)
+    running = sum(item['status'] == 'running' for item in scenes)
+    manifest = state.get('sceneSoundManifest') or {}
+    ready = (manifest.get('storyboardFingerprint') == fingerprint
+             and state.get('sceneSoundManifestStatus') == 'aligned')
+    status = 'aligned' if ready else 'failed' if failed else 'running' if running else 'partial' if completed else 'pending'
+    return {'status': status, 'storyboardFingerprint': fingerprint, 'completed': completed,
+            'failed': failed, 'running': running, 'total': len(scenes), 'scenes': scenes,
+            'manifestStatus': state.get('sceneSoundManifestStatus', 'missing')}
 
 
 def require_cast_design_package(state):
@@ -73,6 +116,237 @@ def workflow_tts_workspace(project_id, language):
     output = folder / 'audio'
     output.mkdir(parents=True, exist_ok=True)
     return folder / f'narration.{language}.json', output
+
+
+def _atomic_json(path, value):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(path.suffix + '.tmp')
+    temp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf-8')
+    os.replace(temp, path)
+
+
+def _approved_storyboard(state):
+    storyboard = state.get('approvedStoryboard')
+    if not isinstance(storyboard, dict) or not isinstance(storyboard.get('content'), str):
+        raise ValueError('正式分镜尚未生成并批准，不能制作逐场声音')
+    fingerprint = hashlib.sha256(storyboard['content'].encode('utf-8')).hexdigest()
+    if storyboard.get('fingerprint') != fingerprint or not (storyboard.get('approvedAt') or storyboard.get('status') == 'approved'):
+        raise ValueError('正式分镜尚未批准或指纹已失效，不能制作逐场声音')
+    scenes = storyboard.get('scenes')
+    if not isinstance(scenes, list) or not scenes:
+        raise ValueError('已批准分镜缺少可制作的 scene/line 数据')
+    return storyboard
+
+
+def _scene_audio_status_path(project_id, fingerprint):
+    return FLOW.folder(project_id) / 'narration' / 'scenes' / '.status' / f'{fingerprint}.json'
+
+
+def _load_scene_audio_status(project_id, fingerprint):
+    path = _scene_audio_status_path(project_id, fingerprint)
+    try:
+        value = json.loads(path.read_text(encoding='utf-8'))
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _update_scene_audio_status(project_id, fingerprint, key, replacement=None, **updates):
+    """Atomically merge one scene receipt without losing another scene's update."""
+    with _SCENE_AUDIO_STATUS_LOCK:
+        path = _scene_audio_status_path(project_id, fingerprint)
+        statuses = _load_scene_audio_status(project_id, fingerprint)
+        current = dict(statuses.get(key) or {})
+        if replacement is not None:
+            current = dict(replacement)
+        current.update(updates)
+        statuses[key] = current
+        _atomic_json(path, statuses)
+        return current
+
+
+def _native_scene_audio(project_id, state, scene, engine, voice, voice_map=None):
+    """Run Papermorph's native line TTS -> mouths.py -> join.py --words chain.
+
+    Work files are durable and keyed by approved storyboard fingerprint so tts.py's
+    per-line cache survives retries. Final scene assets are only replaced after all
+    native steps and duration/timing checks have succeeded.
+    """
+    storyboard = _approved_storyboard(state)
+    fingerprint = storyboard['fingerprint']
+    chapter = scene.get('chapter')
+    scene_id = scene.get('sceneId')
+    lines = scene.get('lines')
+    if type(chapter) is not int or chapter < 1 or not isinstance(scene_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', scene_id):
+        raise ValueError('批准分镜中的章节或 scene ID 无效')
+    if not isinstance(lines, list) or not lines:
+        raise ValueError(f'{scene_id} 没有正式台词行，不能生成 scene audio')
+    clean_lines = []
+    seen = set()
+    for line in lines:
+        if (not isinstance(line, dict) or not isinstance(line.get('lineId'), str)
+                or not re.fullmatch(r'[A-Za-z0-9_-]+', line['lineId']) or line['lineId'] in seen
+                or not isinstance(line.get('text'), str) or not line['text'].strip()):
+            raise ValueError(f'{scene_id} 的台词必须有唯一 line ID 和非空文本')
+        speaker = line.get('speakerId')
+        if speaker is not None and (not isinstance(speaker, str) or not re.fullmatch(r'cast-\d{2}', speaker)):
+            raise ValueError(f'{scene_id}/{line["lineId"]} 的 speaker ID 必须是稳定角色 ID')
+        seen.add(line['lineId'])
+        clean_lines.append({'lineId': line['lineId'], 'speakerId': speaker, 'text': line['text'].strip()})
+
+    language = state.get('intake', {}).get('language', 'en')
+    if engine not in ('edge', 'kokoro'):
+        raise ValueError('逐场 TTS 请选择 Edge 或 Kokoro')
+    if engine == 'kokoro' and language != 'en':
+        raise ValueError('Kokoro 逐词时间目前仅支持英文，请选择 Edge')
+    if not isinstance(voice, str) or not voice.strip():
+        raise ValueError('缺少有效的 TTS 声音')
+    selected_voices = voice_map if isinstance(voice_map, dict) else {}
+    speaker_ids = {line['speakerId'] for line in clean_lines if line['speakerId']}
+    voices = {speaker_id: str(selected_voices.get(speaker_id) or voice).strip() for speaker_id in speaker_ids}
+    beats = {}
+    for line in clean_lines:
+        beat = line['lineId']
+        beats[beat] = ({'speaker': line['speakerId'], 'text': line['text']}
+                       if line['speakerId'] else line['text'])
+
+    project_root = FLOW.folder(project_id)
+    work = project_root / '.scene-audio-work' / fingerprint / f'ch{chapter:02d}' / scene_id
+    work.mkdir(parents=True, exist_ok=True)
+    source = work / f'narration.{language}.json'
+    output = work / 'audio'
+    output.mkdir(exist_ok=True)
+    spec = {'engine': engine, 'voice': voice, 'rate': '+0%', 'beats': beats}
+    if voices:
+        spec['voices'] = {speaker: {'voice': value, 'rate': '+0%'} for speaker, value in voices.items()}
+    _atomic_json(source, spec)
+
+    status_path = _scene_audio_status_path(project_id, fingerprint)
+    key = f'{chapter}:{scene_id}'
+    with _SCENE_AUDIO_STATUS_LOCK:
+        record = dict((_load_scene_audio_status(project_id, fingerprint).get(key) or {}))
+    input_hash = hashlib.sha256(json.dumps({'lines': clean_lines, 'engine': engine, 'voices': voices or {'default': voice}},
+                                           ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    final_root = project_root / 'narration' / 'scenes' / f'ch{chapter:02d}' / scene_id
+    final_audio = final_root / f'{scene_id}.mp3'
+    final_timing = final_root / f'{scene_id}.json'
+    if (record.get('status') == 'complete' and record.get('inputHash') == input_hash
+            and record.get('storyboardFingerprint') == fingerprint and final_audio.is_file() and final_timing.is_file()):
+        try:
+            timing = json.loads(final_timing.read_text(encoding='utf-8'))
+            if timing.get('alignment') == 'aligned' and timing.get('storyboardFingerprint') == fingerprint:
+                return record
+        except (OSError, ValueError):
+            pass
+
+    _update_scene_audio_status(project_id, fingerprint, key, {
+        'chapter': chapter, 'sceneId': scene_id, 'status': 'running', 'stage': 'tts',
+        'completedLines': 0, 'totalLines': len(clean_lines), 'storyboardFingerprint': fingerprint,
+        'inputHash': input_hash, 'updatedAt': __import__('time').time()})
+    command_prefix = ['uv', 'run'] + (['--python', '3.12', '--with', 'kokoro'] if engine == 'kokoro' else ['--with', 'edge-tts'])
+    try:
+        commands = [
+            ('tts', command_prefix + ['python', str(ROOT / '.claude/skills/papermorph/scripts/tts.py'), str(source), str(output)]),
+            ('mouths', ['uv', 'run', 'python', str(ROOT / '.claude/skills/papermorph/scripts/mouths.py'), str(source), str(output)]),
+            ('join', ['uv', 'run', 'python', str(ROOT / '.claude/skills/papermorph/scripts/join.py'), str(output),
+                      f'{scene_id}=' + ','.join(line['lineId'] for line in clean_lines), '--words', str(source)]),
+        ]
+        for stage, command in commands:
+            _update_scene_audio_status(project_id, fingerprint, key,
+                                       stage=stage, updatedAt=__import__('time').time())
+            result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=3600)
+            if result.returncode:
+                raise ValueError((result.stderr or result.stdout).strip()[-3000:] or f'原生 {stage} 失败')
+            if stage == 'tts':
+                cache_path = source.with_suffix('.timings.json')
+                cache = json.loads(cache_path.read_text(encoding='utf-8')) if cache_path.is_file() else {}
+                if any(not (output / f"{line['lineId']}.mp3").is_file() or not (cache.get(line['lineId']) or {}).get('words') for line in clean_lines):
+                    raise ValueError('Papermorph TTS 未为每条正式台词生成音频和逐词时间')
+                _update_scene_audio_status(project_id, fingerprint, key,
+                                           completedLines=len(clean_lines), updatedAt=__import__('time').time())
+
+        cache = json.loads(source.with_suffix('.timings.json').read_text(encoding='utf-8'))
+        shots_text = (output / 'shots.js').read_text(encoding='utf-8')
+        match = re.search(rf'^TIMINGS\.{re.escape(scene_id)} = (\{{.*\}});$', shots_text, re.MULTILINE)
+        if not match:
+            raise ValueError('Papermorph join.py 未写出 scene timing')
+        joined = json.loads(match.group(1))
+        words = []
+        parts = joined.get('parts') or {}
+        for line in clean_lines:
+            entry = cache.get(line['lineId']) or {}
+            part_start = parts.get(line['lineId'])
+            if type(part_start) not in (int, float):
+                raise ValueError(f"join.py timing 缺少台词 {line['lineId']} 的 scene 起点")
+            lag = entry.get('lag', 0.12 if engine == 'edge' else 0)
+            for at, word in entry.get('words') or []:
+                words.append({'time': round(part_start + at + lag, 3), 'word': str(word)})
+        words.sort(key=lambda item: item['time'])
+        if not words:
+            raise ValueError('Papermorph join.py 没有可用的逐词时间')
+        if re.sub(r'\s+', ' ', ''.join(w['word'] for w in words)).casefold() == '':
+            raise ValueError('Papermorph join.py 的逐词时间为空')
+        joined_audio = output / f'{scene_id}.mp3'
+        probe = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', str(joined_audio)],
+                               capture_output=True, text=True, timeout=30)
+        if probe.returncode or not joined_audio.is_file() or joined_audio.stat().st_size == 0:
+            raise ValueError('Papermorph join.py 未生成有效 joined scene audio')
+        duration = float(probe.stdout.strip())
+        if duration <= 0 or abs(duration - float(joined.get('dur', 0))) > 0.08:
+            raise ValueError('joined audio 实际时长与 Papermorph scene timing 不一致')
+        final_root.mkdir(parents=True, exist_ok=True)
+        staged_audio = final_audio.with_suffix('.mp3.tmp')
+        staged_timing = final_timing.with_suffix('.json.tmp')
+        shutil.copyfile(joined_audio, staged_audio)
+        timing_payload = {'version': 1, 'alignment': 'aligned', 'method': f'papermorph:{engine}',
+                          'storyboardFingerprint': fingerprint, 'duration': duration,
+                          'timing': {'alignment': 'aligned', 'method': f'papermorph:{engine}', 'dur': duration,
+                                     'words': words, 'parts': parts, 'cues': joined.get('cues', []),
+                                     'mouthsFile': str((output / 'mouths.js').relative_to(work))}}
+        # The workflow validator reads `timing` as this object and checks exact line text.
+        _atomic_json(staged_timing, timing_payload)
+        os.replace(staged_audio, final_audio)
+        os.replace(staged_timing, final_timing)
+        record = {'chapter': chapter, 'sceneId': scene_id, 'status': 'complete', 'stage': 'complete',
+                  'completedLines': len(clean_lines), 'totalLines': len(clean_lines),
+                  'storyboardFingerprint': fingerprint, 'inputHash': input_hash,
+                  'audio': final_audio.relative_to(project_root / 'narration' / 'scenes').as_posix(),
+                  'timing': final_timing.relative_to(project_root / 'narration' / 'scenes').as_posix(),
+                  'duration': duration, 'audioBytes': final_audio.stat().st_size, 'updatedAt': __import__('time').time()}
+        _update_scene_audio_status(project_id, fingerprint, key, replacement=record)
+        return record
+    except Exception as exc:
+        _update_scene_audio_status(project_id, fingerprint, key,
+                                   status='failed', stage=record.get('stage', 'unknown'),
+                                   error=str(exc), updatedAt=__import__('time').time())
+        raise
+
+
+def _start_scene_audio(project_id, state, scene, engine, voice, voices, lock):
+    """Run one native scene job off the request thread; progress is durable."""
+    def worker():
+        try:
+            _native_scene_audio(project_id, state, scene, engine, voice, voices)
+            current = FLOW.read(project_id)
+            storyboard = _approved_storyboard(current)
+            fingerprint = storyboard['fingerprint']
+            statuses = _load_scene_audio_status(project_id, fingerprint)
+            if all((statuses.get(f"{item.get('chapter')}:{item.get('sceneId')}") or {}).get('status') == 'complete'
+                   for item in storyboard['scenes'] if isinstance(item, dict)):
+                manifest_scenes = []
+                for item in storyboard['scenes']:
+                    entry = statuses[f"{item['chapter']}:{item['sceneId']}"]
+                    manifest_scenes.append({'chapter': item['chapter'], 'sceneId': item['sceneId'],
+                                            'lines': item['lines'], 'audio': entry['audio'], 'timing': entry['timing']})
+                FLOW.update(project_id, 'scene-sound-manifest', {
+                    'manifest': {'version': 2, 'storyboardFingerprint': fingerprint, 'scenes': manifest_scenes}})
+        except Exception:
+            # _native_scene_audio persists the concrete failure receipt.
+            pass
+        finally:
+            lock.release()
+    threading.Thread(target=worker, name=f'papermorph-scene-audio-{scene.get("sceneId")}', daemon=True).start()
 
 
 def _zip_tree(root, archive, prefix='', exclude=None):
@@ -305,6 +579,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(200, FLOW.available())
             if path.startswith('/api/workflow/'):
                 return self.respond(200, FLOW.read(path.rsplit('/', 1)[-1]))
+            scene_audio_match = re.fullmatch(r'/api/workflow-scene-audio/([0-9a-f]{32})', path)
+            if scene_audio_match:
+                project_id = scene_audio_match.group(1)
+                state = FLOW.read(project_id)
+                return self.respond(200, _scene_audio_progress(project_id, state))
             concept_match = re.fullmatch(r'/api/workflow-concept/([0-9a-f]{32})/([0-9a-f]{32})(?:\.(?:png|jpe?g|webp))?', path)
             if concept_match:
                 project_id, image_id = concept_match.groups()
@@ -398,6 +677,53 @@ class Handler(BaseHTTPRequestHandler):
             project = STORE.load(data['projectId'])
             if path == '/api/workflow':
                 return self.respond(200, FLOW.update(project['id'], data.get('action'), data))
+            if path == '/api/workflow-scene-audio':
+                state = FLOW.read(project['id'])
+                storyboard = _approved_storyboard(state)
+                engine = data.get('engine')
+                language = state.get('intake', {}).get('language', 'en')
+                if engine not in ('edge', 'kokoro'):
+                    raise ValueError('请选择 Edge 或 Kokoro 作为逐场声音引擎')
+                if engine == 'kokoro' and language != 'en':
+                    raise ValueError('Kokoro 的逐词时间目前仅支持英文，请改用 Edge')
+                scene_id = data.get('sceneId')
+                if not isinstance(scene_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', scene_id):
+                    raise ValueError('scene ID 无效')
+                try:
+                    chapter = int(data.get('chapter'))
+                except (TypeError, ValueError):
+                    chapter = None
+                matches = [item for item in storyboard['scenes']
+                           if isinstance(item, dict) and item.get('sceneId') == scene_id
+                           and (chapter is None or item.get('chapter') == chapter)]
+                if len(matches) != 1:
+                    if not matches:
+                        raise ValueError('scene 不属于当前已批准分镜')
+                    raise ValueError('已批准分镜存在重复 scene ID，无法安全生成声音')
+                scene = matches[0]
+                if scene is None:
+                    raise ValueError('scene 不属于当前已批准分镜')
+                if type(scene.get('chapter')) is not int or not 1 <= scene['chapter'] <= len((state.get('plan') or {}).get('chapters') or []):
+                    raise ValueError('scene 章节编号无效')
+                default_voice = ('af_heart' if engine == 'kokoro' else
+                                 'zh-CN-XiaoxiaoNeural' if language == 'zh' else 'en-US-JennyNeural')
+                voice = data.get('voice') or state.get('intake', {}).get('voice') or default_voice
+                if not isinstance(voice, str) or not voice.strip() or len(voice) > 160:
+                    raise ValueError('TTS voice 无效')
+                voices = data.get('voices')
+                if voices is not None and (not isinstance(voices, dict) or len(voices) > 100
+                                           or any(not isinstance(key, str) or not isinstance(value, str)
+                                                  or len(key) > 80 or not value.strip() or len(value) > 160
+                                                  for key, value in voices.items())):
+                    raise ValueError('角色声音映射无效')
+                fingerprint = storyboard['fingerprint']
+                scene_key = f"{scene.get('chapter')}:{scene_id}"
+                lock = _scene_audio_lock(project['id'], fingerprint, scene_key)
+                if not lock.acquire(blocking=False):
+                    raise ValueError(f'{scene_id} 正在生成，请稍后查看进度')
+                _start_scene_audio(project['id'], state, scene, engine, voice, voices, lock)
+                return self.respond(202, {'accepted': True,
+                                          'progress': _scene_audio_progress(project['id'], FLOW.read(project['id']))})
             if path == '/api/character-image':
                 character_name = data.get('characterName')
                 state = FLOW.read(project['id'])

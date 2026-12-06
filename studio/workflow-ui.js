@@ -20,6 +20,11 @@ let castGeneratingCharacter = '';
 let animaticEngineChoice = '';
 let animaticEngineProject = null;
 let animaticReplaceAll = false;
+let animaticPanel = 'storyboard';
+let storyboardDraft = null;
+let sceneAudioProgress = null;
+let sceneSoundPollTimer;
+let storyboardEditMode = false;
 const visualTabs = [
   {key:'style', label:'visual.style'},
   {key:'characters', label:'visual.characters'},
@@ -168,6 +173,7 @@ function defaultStage() {
   const activeJob=['running','failed','interrupted','cancelled'].includes(job.status);
   if(job.returnStage==='cast'&&job.kind==='visual') return 'cast';
   if(job.kind==='cast-designs') return 'cast';
+  if(job.returnStage==='animatic'&&job.kind==='storyboard') return 'animatic';
   if(activeJob&&job.kind==='cast') return 'cast';
   if(activeJob&&job.kind==='plan') return 'plan';
   if(activeJob&&job.kind==='visual') return 'visual';
@@ -176,6 +182,7 @@ function defaultStage() {
   if(contractStage==='delivery') return 'delivery';
   if(contractStage==='review') return 'review';
   if(contractStage==='production') return 'production';
+  if(contractStage==='scene-sound') return 'animatic';
   if(contractStage==='animatic') return 'animatic';
   if(contractStage==='visual') return workflow?.planApproved&&workflow.intake?.tier==='picture'&&artifactStatus('visualPackage').status!=='approved'?'cast':'visual';
   if(contractStage==='story') return workflow?.planApproved?'cast':'plan';
@@ -778,6 +785,7 @@ function collectVisualPackage() {
   });
   return current;
 }
+
 function renderAnimaticStage(running) {
   if(animaticEngineProject!==project?.id){animaticEngineProject=project?.id;animaticEngineChoice='';animaticReplaceAll=false;}
   const sound=artifactStatus('soundPackage'), animatic=artifactStatus('animatic');
@@ -805,11 +813,96 @@ function renderAnimaticStage(running) {
     return;
   }
   preview.hidden=false;
+  const pictureTier=workflow.intake?.tier==='picture';
+  if(pictureTier) {
+    const storyboard=workflow.approvedStoryboard||{};
+    if(!storyboardDraft || storyboardDraft.fingerprint!==storyboard.fingerprint) storyboardDraft=structuredClone(storyboard);
+    const tabs=document.createElement('nav');tabs.className='animatic-subtabs';tabs.setAttribute('aria-label',t('animatic.sections'));
+    [['storyboard','animatic.storyboardTab'],['sceneSound','animatic.sceneSoundTab'],['narration','animatic.narrationTab']].forEach(([key,label])=>{
+      const button=document.createElement('button');button.type='button';button.className=animaticPanel===key?'active':'';button.textContent=t(label);button.setAttribute('aria-current',animaticPanel===key?'page':'false');
+      button.onclick=()=>{animaticPanel=key;renderAnimaticStage(running);};tabs.append(button);
+    });content.append(tabs);
+    if(animaticPanel==='storyboard') {
+      const panel=document.createElement('section');panel.className='animatic-panel';
+      const intro=document.createElement('p');intro.className='help';intro.textContent=t('animatic.storyboardHelp');panel.append(intro);
+        const approved=storyboard.status==='approved'&&storyboard.fingerprint;
+      const stateLine=document.createElement('p');stateLine.className='stage-state '+(approved?'ready':'');stateLine.textContent=approved?t('animatic.storyboardApproved'):storyboard.scenes?.length?t('animatic.storyboardDraft'):t('animatic.storyboardMissing');panel.append(stateLine);
+      if(!storyboard.scenes?.length) {
+        const generate=document.createElement('button');generate.type='button';generate.className='primary';generate.textContent=t('animatic.generateStoryboard');generate.disabled=running||busy||!workflow.planApproved;
+        generate.onclick=()=>flowWork(async()=>{await startJob('storyboard','','animatic');});panel.append(generate);
+      } else {
+        storyboardDraft.scenes.forEach((scene,sceneIndex)=>{
+          const card=document.createElement('article');card.className='storyboard-scene';
+          const heading=document.createElement('h3');heading.textContent=`${String(scene.chapter).padStart(2,'0')} · ${scene.title||scene.sceneId}`;card.append(heading);
+          // Scene lines are the canonical screenplay consumed by the native
+          // TTS/join pipeline. Keep them visible and editable beside the shot
+          // fields so changing a shot's dialogue cannot leave stale audio text.
+          const linesWrap=document.createElement('div');linesWrap.className='storyboard-lines';
+          const linesLabel=document.createElement('p');linesLabel.className='storyboard-lines-label';linesLabel.textContent=t('animatic.sceneLines');linesWrap.append(linesLabel);
+          (scene.lines||[]).forEach((line,lineIndex)=>{
+            const row=document.createElement('label');row.className='storyboard-line';
+            const speaker=document.createElement('span');speaker.textContent=line.speakerId||t('animatic.narrator');
+            const input=document.createElement('textarea');input.rows=1;input.value=line.text||'';input.disabled=running||busy||(approved&&!storyboardEditMode);
+            input.oninput=()=>{line.text=input.value;const shot=scene.shots?.[lineIndex];if(shot)shot.speakerText=input.value;};
+            row.append(speaker,input);linesWrap.append(row);
+          });
+          card.append(linesWrap);
+          (scene.shots||[]).forEach((shot,shotIndex)=>{
+            const shotCard=document.createElement('section');shotCard.className='storyboard-shot';shotCard.dataset.sceneId=scene.sceneId;shotCard.dataset.shotId=shot.shotId||`${scene.sceneId}-${shotIndex+1}`;
+            const shotTitle=document.createElement('h4');shotTitle.textContent=`${shot.shotId||`${scene.sceneId}-${shotIndex+1}`} · ${shot.start??0}s–${shot.end??0}s`;shotCard.append(shotTitle);
+            const fields=[['visual','animatic.shotVisual'],['speakerText','animatic.shotDialogue'],['cast','animatic.shotCast'],['set','animatic.shotSet'],['props','animatic.shotProps'],['framing','animatic.shotFraming'],['motion','animatic.shotMotion'],['transition','animatic.shotTransition'],['motivation','animatic.shotMotivation']];
+            fields.forEach(([key,label])=>{const wrap=document.createElement('label');wrap.className='storyboard-field';wrap.textContent=t(label);const input=document.createElement('textarea');input.rows=key==='visual'||key==='motivation'?2:1;input.value=Array.isArray(shot[key])?shot[key].join(', '):(shot[key]??'');input.disabled=running||busy||(approved&&!storyboardEditMode);input.oninput=()=>{shot[key]=['cast','props'].includes(key)?input.value.split(',').map(value=>value.trim()).filter(Boolean):input.value;if(key==='speakerText'&&scene.lines?.[shotIndex])scene.lines[shotIndex].text=input.value;};wrap.append(input);shotCard.append(wrap);});
+            [['start','animatic.shotStart'],['end','animatic.shotEnd']].forEach(([key,label])=>{const wrap=document.createElement('label');wrap.className='storyboard-time';wrap.textContent=t(label);const input=document.createElement('input');input.type='number';input.min='0';input.step='0.1';input.value=shot[key]??0;input.disabled=running||busy||(approved&&!storyboardEditMode);input.oninput=()=>shot[key]=Number(input.value);wrap.append(input);shotCard.append(wrap);});
+            card.append(shotCard);
+          });panel.append(card);
+        });
+        const actions=document.createElement('div');actions.className='animatic-controls';
+        if(approved){const revise=document.createElement('button');revise.type='button';revise.className='quiet';revise.textContent=t(storyboardEditMode?'animatic.cancelStoryboardEdit':'animatic.editStoryboard');revise.disabled=running||busy;revise.onclick=()=>{storyboardEditMode=!storyboardEditMode;storyboardDraft=structuredClone(storyboard);renderAnimaticStage(running);};actions.append(revise);}
+        const save=document.createElement('button');save.type='button';save.className='quiet';save.textContent=t('animatic.saveStoryboard');save.disabled=running||busy||approved;
+        save.onclick=()=>flowWork(async()=>{workflow=await flowAction('save-storyboard',{storyboard:{scenes:storyboardDraft.scenes}});storyboardDraft=structuredClone(workflow.approvedStoryboard||{});notify(t('animatic.storyboardSaved'));});
+        save.disabled=running||busy||(approved&&!storyboardEditMode);
+        const approveButton=document.createElement('button');approveButton.type='button';approveButton.className='primary';approveButton.textContent=t('animatic.approveStoryboard');approveButton.disabled=running||busy||approved||!storyboard.scenes?.length;
+        approveButton.onclick=()=>flowWork(async()=>{if(JSON.stringify(storyboardDraft.scenes)!==JSON.stringify(storyboard.scenes))await flowAction('save-storyboard',{storyboard:{scenes:storyboardDraft.scenes}});workflow=await flowAction('approve-storyboard');notify(t('animatic.storyboardApproved'));});
+        const regenerate=document.createElement('button');regenerate.type='button';regenerate.className='quiet';regenerate.textContent=t('animatic.regenerateStoryboard');regenerate.disabled=running||busy;
+        regenerate.onclick=()=>flowWork(async()=>{await startJob('storyboard','','animatic');});actions.append(save,approveButton,regenerate);panel.append(actions);
+      }
+      content.append(panel);return;
+    } else if(animaticPanel==='sceneSound') {
+      const panel=document.createElement('section');panel.className='animatic-panel';
+      const approved=storyboard.status==='approved'&&storyboard.fingerprint;
+      const intro=document.createElement('p');intro.className='help';intro.textContent=t('animatic.sceneSoundHelp');panel.append(intro);
+      const engine=document.createElement('select');engine.className='animatic-engine';engine.setAttribute('aria-label',t('animatic.engineLabel'));
+      [['edge',t('animatic.edge')],['kokoro',t('animatic.kokoro')]].forEach(([value,label])=>{const option=document.createElement('option');option.value=value;option.textContent=label;option.disabled=value==='kokoro'&&(workflow.intake?.language||'en')!=='en';engine.append(option);});engine.value=animaticEngineChoice||'edge';engine.onchange=()=>{animaticEngineChoice=engine.value;};
+      const scenes=storyboard.scenes||[];const statuses=sceneAudioProgress?.scenes||workflow.sceneSoundProgress?.scenes||[];
+      const progress=document.createElement('p');progress.className='stage-state';progress.setAttribute('role','status');progress.textContent=t('animatic.sceneSoundProgress',{completed:sceneAudioProgress?.completed||0,total:sceneAudioProgress?.total||scenes.length});panel.append(progress);
+      scenes.forEach(scene=>{const row=document.createElement('article');row.className='scene-sound-row';row.dataset.sceneId=scene.sceneId;const copy=document.createElement('div');const title=document.createElement('h3');title.textContent=`${String(scene.chapter).padStart(2,'0')} · ${scene.title||scene.sceneId}`;const status=statuses.find(item=>item.sceneId===scene.sceneId&&item.chapter===scene.chapter);const detail=document.createElement('p');detail.textContent=status?.status==='complete'?t('animatic.sceneAudioReady'):status?.status==='running'?t('animatic.sceneAudioRunning',{stage:status.stage||'',completed:status.completedLines||0,total:status.totalLines||0}):status?.status==='failed'?t('animatic.sceneAudioFailed',{error:status.error||''}):t('animatic.sceneAudioPending');copy.append(title,detail);const generate=document.createElement('button');generate.type='button';generate.className='quiet';generate.textContent=t(status?.status==='complete'?'animatic.regenerateSceneAudio':'animatic.generateSceneAudio');generate.disabled=running||busy||!approved||status?.status==='running';generate.onclick=()=>flowWork(async()=>{const result=await api('/api/workflow-scene-audio',{projectId:project.id,chapter:scene.chapter,sceneId:scene.sceneId,engine:engine.value});sceneAudioProgress=result.progress||null;if(result.workflow)workflow=result.workflow;renderWorkflow();});row.append(copy,generate);panel.append(row);});
+      if(approved&&(!sceneAudioProgress||sceneAudioProgress.status==='running'||sceneAudioProgress.running)){clearTimeout(sceneSoundPollTimer);sceneSoundPollTimer=setTimeout(async()=>{try{sceneAudioProgress=await api(`/api/workflow-scene-audio/${project.id}`);renderAnimaticStage(running);}catch{}},2500);}
+      content.append(panel);return;
+    } else {
+      // Chapter narration remains a reference/preview lane. Production audio is
+      // generated against approved scene lines in the scene-sound panel.
+    }
+  }
+  const narrationRequired=!['scroll','explore'].includes(workflow.intake?.tier);
+  const chapterAudioReady=(workflow.plan?.chapters||[]).every((chapter,index)=>
+    !chapter.narration?.trim() || workflow.chapterAudioStatus?.[index]?.audio);
+  const manifestStatus=workflow.sceneSoundManifestStatus||sound.manifestStatus||'missing';
+  const referenceOnly=pictureTier
+    ?sound.status!=='aligned'||sound.status==='scene-audio-required'||manifestStatus!=='aligned'
+    :narrationRequired&&!chapterAudioReady;
   if(running && workflow.job?.kind==='animatic'){state.textContent=t('animatic.running');state.className='stage-state loading';}
   else if(running){state.textContent=t('animatic.otherJob');state.className='stage-state';}
   else if(animatic.status==='approved'){state.textContent=t('animatic.approved');state.className='stage-state ready';}
-  else if(sound.status==='aligned'){state.textContent=t('animatic.ready');state.className='stage-state ready';}
+  else if((!narrationRequired||!referenceOnly)){state.textContent=t('animatic.ready');state.className='stage-state ready';}
   else {state.textContent=t('animatic.waiting');state.className='stage-state';blockers.hidden=false;blockers.textContent=t('animatic.blockedAlignment');}
+  if(pictureTier && animaticPanel==='narration') {
+    const soundSummary=document.createElement('section');soundSummary.className='stage-callout';soundSummary.setAttribute('aria-live','polite');
+    const soundTitle=document.createElement('h3');soundTitle.textContent=t('animatic.sceneSoundTitle');
+    const soundCopy=document.createElement('p');soundCopy.textContent=referenceOnly
+      ?t('animatic.sceneSoundMissing',{status:t(`animatic.manifest.${manifestStatus}`)})
+      :t('animatic.sceneSoundReady',{count:sound.alignedScenes||workflow.sceneSoundManifest?.scenes?.length||0});
+    soundSummary.append(soundTitle,soundCopy);content.append(soundSummary);
+  }
   const chapters=workflow.plan?.chapters||[];
   if(!chapters.length){const empty=document.createElement('div');empty.className='flow-empty';empty.textContent=t('animatic.noScenes');content.append(empty);}
   const language=workflow.intake?.language||'en';
@@ -842,6 +935,7 @@ function renderAnimaticStage(running) {
     const number=document.createElement('span');number.className='animatic-number';number.textContent=String(index+1).padStart(2,'0');
     const copy=document.createElement('div');const title=document.createElement('h3');title.textContent=chapter.title;const narration=document.createElement('p');narration.textContent=chapter.narration;copy.append(title,narration);
     const chapterStatus=workflow.chapterAudioStatus?.[index]||{};
+    const chapterReferenceOnly=referenceOnly;
     const controls=document.createElement('div');controls.className='animatic-controls';
     const generate=document.createElement('button');generate.type='button';generate.className='quiet';generate.textContent=t('animatic.generate');generate.disabled=running||busy||!chapter.narration?.trim();
     generate.disabled=generate.disabled||!animaticEngineChoice;
@@ -852,7 +946,7 @@ function renderAnimaticStage(running) {
     input.onchange=event=>{const file=event.target.files?.[0];if(!file)return;flowWork(async()=>{workflow=await api('/api/workflow-audio',{projectId:project.id,chapterIndex:index,name:file.name,data:await fileData(file)});notify(t('animatic.uploaded',{chapter:index+1}));}).finally(()=>{input.value='';});};
     controls.append(generate,upload,input);
     const badges=document.createElement('div');badges.className='animatic-badges';
-    ['audio','captions','timing'].forEach(key=>{const badge=document.createElement('span');badge.className='status-badge '+(chapterStatus[key]?'ready':'pending');badge.textContent=t('animatic.'+key)+(chapterStatus[key]?' · '+t('animatic.complete'):' · '+t('animatic.notStarted'));badges.append(badge);});
+    ['audio','captions','timing'].forEach(key=>{const badge=document.createElement('span');badge.className='status-badge '+(chapterStatus[key]?'ready':'pending');badge.textContent=t(chapterReferenceOnly?'animatic.reference.'+key:'animatic.'+key)+(chapterStatus[key]?' · '+t(chapterReferenceOnly?'animatic.referenceReady':'animatic.complete'):' · '+t('animatic.notStarted'));badges.append(badge);});
     const statusLine=document.createElement('div');statusLine.className='animatic-row-status';statusLine.append(badges);
     if(chapterStatus.audio){const player=document.createElement('audio');player.controls=true;player.preload='none';player.src=`/api/workflow-audio/${project.id}/${String(index+1).padStart(2,'0')}.mp3?v=${encodeURIComponent(chapterStatus.wordCount||0)}`;player.setAttribute('aria-label',t('animatic.listen',{chapter:index+1}));statusLine.append(player);}
     row.append(number,copy,controls,statusLine);content.append(row);
@@ -956,7 +1050,10 @@ function renderWorkflow() {
     const label=t(`production.phase.${step.phase||step.label}`);
     const resumed=step.resumeMode==='session'?'production.sessionResume':step.resumeMode==='files'?'production.fileResume':'';
     item.textContent=(step.chapter?t('production.chapter',{number:step.chapter})+' · ':'')+label+' · '+t(`production.state.${step.status}`)+(step.reusedFrom?' · '+t('production.reused'):resumed?' · '+t(resumed):'');
-    item.dataset.state=step.status==='succeeded'?'done':step.status==='running'?'active':'failed';
+    // A legacy pilot that needs rebuilding is an actionable warning, not a
+    // failed production step. Keep the original artifact visible while the
+    // current run rebuilds it under the new contract.
+    item.dataset.state=step.status==='succeeded'?'done':step.status==='running'?'active':step.status==='needs-rebuild'?'needs-rebuild':'failed';
     if(step.status==='running') item.setAttribute('aria-current','step');
     stepList.append(item);
   }
@@ -1065,7 +1162,7 @@ function schedulePoll() {
       workflow=next;jobActivity=log.activity||null;$('job-log').textContent=log.log||t('job.preparing');
       if(workflow.job.status==='succeeded') {
         flowStage=workflow.job.returnStage|| (workflow.job.kind==='plan'?'plan':workflow.job.kind==='cast'||workflow.job.kind==='cast-designs'?'cast':workflow.job.kind==='visual'?'visual':'review');
-        const message=workflow.job.kind==='plan'?'job.planGenerated':workflow.job.kind==='cast'?'cast.generated':workflow.job.kind==='cast-designs'?'cast.designPackageReady':workflow.job.kind==='visual'?(workflow.job.returnStage==='cast'?'cast.designPackageReady':'visual.generated'):'job.pilotGenerated';
+        const message=workflow.job.kind==='plan'?'job.planGenerated':workflow.job.kind==='cast'?'cast.generated':workflow.job.kind==='cast-designs'?'cast.designPackageReady':workflow.job.kind==='visual'?(workflow.job.returnStage==='cast'?'cast.designPackageReady':'visual.generated'):workflow.job.kind==='storyboard'?'animatic.storyboardGenerated':'job.pilotGenerated';
         notify(t(message));
       }
       renderWorkflow();if(workflow.job.status==='running')schedulePoll();
