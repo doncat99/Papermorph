@@ -7,9 +7,7 @@ import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
-import tempfile
 from pathlib import Path
 
 
@@ -50,25 +48,6 @@ def _normalize(payload, duration, method, expected_text):
             'words': aligned, 'alignment': 'aligned', 'method': method}
 
 
-def _align_whisper(audio_path, text, duration):
-    local_whisper = Path(__file__).resolve().parent.parent / '.venv' / 'bin' / 'whisper'
-    executable = shutil.which('whisper') or (str(local_whisper) if local_whisper.is_file() else None)
-    if not executable:
-        raise ValueError('没有可用的录音文本对齐器。请配置 PAPERMORPH_AUDIO_ALIGNER_COMMAND，或安装 Whisper 适配器。')
-    with tempfile.TemporaryDirectory() as temp:
-        result = subprocess.run([executable, str(audio_path), '--model', 'tiny', '--output_format', 'json',
-                                 '--output_dir', temp, '--word_timestamps', 'True'],
-                                capture_output=True, text=True, timeout=900)
-        if result.returncode:
-            raise ValueError((result.stderr or result.stdout)[-1200:])
-        report = Path(temp) / (Path(audio_path).stem + '.json')
-        if not report.is_file():
-            raise ValueError('录音对齐器没有生成结果文件')
-        payload = json.loads(report.read_text())
-    words = [word for segment in payload.get('segments', []) for word in segment.get('words', [])]
-    return _normalize({'words': words}, duration, 'whisper', text)
-
-
 def _align_command(audio_path, text, duration):
     """Run a replaceable local adapter using JSON stdin/stdout (no shell)."""
     command = os.environ.get('PAPERMORPH_AUDIO_ALIGNER_COMMAND', '').strip()
@@ -95,16 +74,12 @@ def align_audio(audio_path, text, duration):
     Set PAPERMORPH_AUDIO_ALIGNER=command and provide
     PAPERMORPH_AUDIO_ALIGNER_COMMAND. The command reads JSON from stdin with
     audioPath/text/duration and prints {"words":[{"start":0.0,"word":"..."}]}
-    (or [time, word] pairs) to stdout. `whisper` remains a compatibility adapter.
+    (or [time, word] pairs) to stdout.
     """
     if not _words(text):
         return {'dur': round(duration, 3), 'marks': {}, 'cues': [], 'words': [],
                 'alignment': 'aligned', 'method': 'empty'}
     adapter = os.environ.get('PAPERMORPH_AUDIO_ALIGNER', '').strip().lower()
-    if not adapter:
-        adapter = 'command' if os.environ.get('PAPERMORPH_AUDIO_ALIGNER_COMMAND', '').strip() else 'whisper'
-    if adapter == 'whisper':
-        return _align_whisper(audio_path, text, duration)
-    if adapter == 'command':
-        return _align_command(audio_path, text, duration)
-    raise ValueError(f'未知的录音文本对齐器：{adapter}')
+    if adapter != 'command':
+        raise ValueError('请配置 PAPERMORPH_AUDIO_ALIGNER=command，并提供 PAPERMORPH_AUDIO_ALIGNER_COMMAND')
+    return _align_command(audio_path, text, duration)

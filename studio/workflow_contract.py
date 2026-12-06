@@ -47,76 +47,15 @@ def new_contract():
     }
 
 
-def migrate(state):
-    """Return a backward-compatible state with the explicit contract attached."""
-    result = deepcopy(state) if isinstance(state, dict) else {}
-    existing = result.get("contract") if isinstance(result.get("contract"), dict) else {}
-    contract = new_contract()
-    preserved_stage = existing.get("stage") if isinstance(existing.get("stage"), str) else None
-    has_explicit_stage = preserved_stage in STAGES
-    contract.update({k: existing[k] for k in ("version", "stage") if k in existing})
-    for key, value in (existing.get("artifacts") or {}).items():
-        if key in contract["artifacts"] and isinstance(value, dict):
-            contract["artifacts"][key].update(value)
-    result["contract"] = contract
-    # Only infer a stage for legacy states that predate the explicit contract.
-    # Once a contract has recorded a transition (for example visual -> animatic),
-    # migration must preserve it across every read and write.
-    if result.get("artifact") and not has_explicit_stage:
-        contract["artifacts"]["productionManifest"].update({"status": "ready", "version": 1})
-        contract["artifacts"]["technicalReview"].update({"status": "passed", "version": 1})
-        # Legacy projects were produced before the explicit visual gate existed.
-        # Preserve those completed books as approved visual packages while all
-        # new production jobs still require an explicit visual approval.
-        if contract["artifacts"]["visualPackage"].get("status") == "missing":
-            contract["artifacts"]["visualPackage"].update({"status": "approved", "version": 1, "approvedAt": result.get("artifact", {}).get("createdAt")})
-        contract["stage"] = "review"
-    elif result.get("planApproved") and not has_explicit_stage:
-        contract["artifacts"]["storyPackage"].update({"status": "approved", "version": 1})
-        contract["stage"] = "visual"
-    elif result.get("plan") and not has_explicit_stage:
-        contract["artifacts"]["storyPackage"].update({"status": "ready", "version": 1})
-        contract["stage"] = "story"
-    # Older Studio builds allowed a picture-book plan with no explicit cast
-    # and even approved a generic "Narrative subjects" visual placeholder.
-    # Run this after legacy inference so a missing cast cannot be silently
-    # re-approved by the compatibility branch above on every read.
-    plan = result.get("plan") if isinstance(result.get("plan"), dict) else {}
-    visual = contract["artifacts"]["visualPackage"]
-    package = visual.get("package") if isinstance(visual.get("package"), dict) else {}
-    plan_characters = plan.get("characters") if isinstance(plan.get("characters"), list) else []
-    visual_characters = package.get("characters") if isinstance(package.get("characters"), list) else []
-    placeholders = {"narrative subjects", "story characters", "characters", "subjects"}
-    visual_names = {
-        item.get("name", "").strip().casefold()
-        for item in visual_characters if isinstance(item, dict) and isinstance(item.get("name"), str)
-    }
-    expected_names = {
-        item.get("name", "").strip().casefold()
-        for item in plan_characters if isinstance(item, dict) and isinstance(item.get("name"), str)
-    }
-    invalid_picture_cast = (
-        result.get("intake", {}).get("tier") == "picture"
-        and isinstance(result.get("plan"), dict)
-        and not expected_names
-    )
-    if invalid_picture_cast and result.get("job", {}).get("kind") != "cast":
-        result["planApproved"] = False
-        if result.get("plan"):
-            contract["artifacts"]["storyPackage"].update({"status": "ready", "version": max(1, contract["artifacts"]["storyPackage"].get("version", 0))})
-        visual.update({"status": "missing", "approvedAt": None, "error": "请先补全故事角色，再生成逐个人物的视觉设定。"})
-        contract["stage"] = "story"
-    elif (result.get("intake", {}).get("tier") == "picture"
-          and expected_names
-          and visual.get("status") in ("ready", "approved")
-          and (any(name in placeholders for name in visual_names) or visual_names != expected_names)):
-        # A stale visual cast is a system-owned regeneration task. Keep the
-        # approved story intact; never send the creator back to edit a correct
-        # story because its derived character package drifted.
-        visual.update({"status": "missing", "approvedAt": None,
-                       "error": "角色设定与已确认故事人物不一致，需要按故事重新生成。"})
-        contract["stage"] = "visual"
-    return result
+def require_current_state(state):
+    """Accept only state written with the current explicit contract."""
+    if not isinstance(state, dict):
+        raise ValueError("Workflow state must be an object")
+    contract = state.get("contract")
+    if not isinstance(contract, dict) or contract.get("version") != CONTRACT_VERSION:
+        raise ValueError("Unsupported or legacy Studio workflow state; restart from a new project")
+    validate(contract)
+    return state
 
 
 def validate(contract):
@@ -134,7 +73,7 @@ def validate(contract):
 
 
 def set_artifact(state, name, status, **fields):
-    state = migrate(state)
+    state = require_current_state(state)
     if name not in state["contract"]["artifacts"]:
         raise ValueError("Unknown workflow artefact: " + name)
     item = state["contract"]["artifacts"][name]
@@ -172,13 +111,13 @@ def validate_visual_package(package, expected_characters=None):
                         raise ValueError("角色制作类型无效")
                 elif not isinstance(field_value, str):
                     raise ValueError("视觉包字段必须是文本")
-    if any('scope' in rule for rule in package['cameraRules']) and len(package['cameraRules']) != 1:
-        raise ValueError('全书只设置一套镜头偏好，具体镜头由分镜决定')
-    for rule in package['cameraRules']:
-        # Legacy chapter rules remain readable; new policies are explicitly shot-scoped.
-        if 'scope' in rule:
-            if rule['scope'] != 'per-shot' or any(not rule.get(field, '').strip() for field in ('framing', 'motion', 'transition', 'safeArea')):
-                raise ValueError('镜头方向必须逐镜头决定，并包含景别、运镜、转场和安全区')
+    if len(package['cameraRules']) != 1:
+        raise ValueError('全书必须使用一套镜头偏好，具体镜头由分镜决定')
+    rule = package['cameraRules'][0]
+    if (rule.get('scope') != 'per-shot'
+            or any(not isinstance(rule.get(field), str) or not rule[field].strip()
+                   for field in ('framing', 'motion', 'transition', 'safeArea'))):
+        raise ValueError('镜头规则必须使用 per-shot 决策，并明确景别、运镜、转场和安全区')
     characters = package['characters']
     names = [item['name'].strip() for item in characters]
     if any(name.casefold() in ('narrative subjects', 'story characters', 'characters', 'subjects') for name in names):
@@ -186,13 +125,9 @@ def validate_visual_package(package, expected_characters=None):
     if len({name.casefold() for name in names}) != len(names):
         raise ValueError('视觉包中的角色姓名不能重复')
     for item in characters:
-        # Existing projects predate the explicit puppet selector; retain their
-        # established Papermorph picture-book default when they are reopened.
-        item.setdefault("puppetType", "figurePuppet")
-        if item["puppetType"] not in PUPPET_TYPES:
+        if item.get("puppetType") not in PUPPET_TYPES:
             raise ValueError("角色制作类型无效")
-        item.setdefault("designStatus", "pending")
-        if item["designStatus"] not in ("pending", "changes_requested", "approved"):
+        if item.get("designStatus") not in ("pending", "changes_requested", "approved"):
             raise ValueError("角色定型状态无效")
         if "designFeedback" in item and (not isinstance(item["designFeedback"], str) or len(item["designFeedback"]) > 5000):
             raise ValueError("角色修改建议无效")
@@ -228,7 +163,7 @@ def can_enter(stage, contract):
 
 
 def set_stage(state, stage):
-    state = migrate(state)
+    state = require_current_state(state)
     if stage not in STAGES:
         raise ValueError("Invalid Studio workflow stage")
     if not can_enter(stage, state["contract"]):

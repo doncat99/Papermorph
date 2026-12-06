@@ -28,7 +28,7 @@ class AudioAlignmentTest(unittest.TestCase):
 
     def test_rejects_unknown_adapter_instead_of_marking_audio_aligned(self):
         with patch.dict(os.environ, {'PAPERMORPH_AUDIO_ALIGNER': 'missing'}):
-            with self.assertRaisesRegex(ValueError, '未知的录音文本对齐器'):
+            with self.assertRaisesRegex(ValueError, '请配置 PAPERMORPH_AUDIO_ALIGNER=command'):
                 align_audio('/tmp/audio.mp3', 'known narration', 2.0)
 
     def test_rejects_transcript_that_does_not_match_known_narration(self):

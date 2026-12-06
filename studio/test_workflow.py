@@ -145,7 +145,8 @@ class WorkflowTest(unittest.TestCase):
     def test_production_agent_persists_session_and_retry_uses_resume_command(self):
         session_id = '12345678-1234-1234-1234-123456789abc'
         job_id = 'session-start'
-        state = {'job': {'id': job_id, 'status': 'running', 'kind': 'produce'}}
+        state = self.flow.read(self.pid)
+        state['job'] = {'id': job_id, 'status': 'running', 'kind': 'produce'}
         self.flow.write(self.pid, state)
         folder = self.flow.folder(self.pid) / 'jobs' / job_id / 'steps' / 'shared-design'
         (folder / 'work').mkdir(parents=True)
@@ -180,7 +181,8 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(execution['contextSources']['propCount'], 1)
 
         retry_id = 'session-retry'
-        retry_state = {'job': {'id': retry_id, 'status': 'running', 'kind': 'produce'}}
+        retry_state = self.flow.read(self.pid)
+        retry_state['job'] = {'id': retry_id, 'status': 'running', 'kind': 'produce'}
         self.flow.write(self.pid, retry_state)
         retry = self.flow.folder(self.pid) / 'jobs' / retry_id / 'steps' / 'shared-design'
         (retry / 'work').mkdir(parents=True)
@@ -204,7 +206,8 @@ class WorkflowTest(unittest.TestCase):
     def test_production_agent_upstream_retry_resumes_compactly_without_deleting_worktree(self):
         session_id = '12345678-1234-1234-1234-123456789abc'
         job_id = 'upstream-session-retry'
-        state = {'job': {'id': job_id, 'status': 'running', 'kind': 'produce'}}
+        state = self.flow.read(self.pid)
+        state['job'] = {'id': job_id, 'status': 'running', 'kind': 'produce'}
         self.flow.write(self.pid, state)
         folder = self.flow.folder(self.pid) / 'jobs' / job_id / 'steps' / 'shared-design'
         (folder / 'work').mkdir(parents=True)
@@ -239,7 +242,8 @@ class WorkflowTest(unittest.TestCase):
 
     def test_production_agent_keeps_running_past_previous_five_minute_limit(self):
         job_id = 'long-running-agent'
-        state = {'job': {'id': job_id, 'status': 'running', 'kind': 'produce'}}
+        state = self.flow.read(self.pid)
+        state['job'] = {'id': job_id, 'status': 'running', 'kind': 'produce'}
         self.flow.write(self.pid, state)
         folder = self.flow.folder(self.pid) / 'jobs' / job_id / 'steps' / 'shared-design'
         (folder / 'work').mkdir(parents=True)
@@ -262,16 +266,16 @@ class WorkflowTest(unittest.TestCase):
         execution = json.loads((folder / 'execution.json').read_text())
         self.assertNotIn('timeoutSeconds', execution)
 
-    def test_legacy_visual_failure_is_recovered_as_upstream_error(self):
+    def test_visual_failure_is_recovered_as_upstream_error(self):
         state = self.approved_plan()
         state['intake']['tier'] = 'picture'
         state['plan']['characters'] = [{'name': 'Red', 'role': 'protagonist', 'visualCues': 'Red hood and basket'}]
         state['planApproved'] = True
-        state['job'] = {'id': 'legacy-visual-job', 'kind': 'visual', 'status': 'failed',
+        state['job'] = {'id': 'visual-job', 'kind': 'visual', 'status': 'failed',
                         'returnStage': 'cast', 'error': 'Agent 执行失败，请展开执行记录查看网络、认证或依赖错误。'}
         state['contract']['artifacts']['visualPackage'].update(status='failed', error=state['job']['error'])
         self.flow.write(self.pid, state)
-        log = self.flow.folder(self.pid) / 'jobs' / 'legacy-visual-job' / 'agent.log'
+        log = self.flow.folder(self.pid) / 'jobs' / 'visual-job' / 'agent.log'
         log.parent.mkdir(parents=True)
         log.write_text('ERROR: {"error":{"message":"Upstream request failed","type":"upstream_error"}}')
 
@@ -515,7 +519,7 @@ class WorkflowTest(unittest.TestCase):
         package['cameraRules'][0]['motion'] = 'Prefer static holds'
         self.assertEqual(validate_visual_package(package)['cameraRules'][0]['motion'], 'Prefer static holds')
         package['cameraRules'][0]['scope'] = 'chapter'
-        with self.assertRaisesRegex(ValueError, '逐镜头'):
+        with self.assertRaisesRegex(ValueError, 'per-shot'):
             validate_visual_package(package)
 
     def test_camera_preferences_save_reload_and_generation_schema(self):
@@ -570,7 +574,8 @@ class WorkflowTest(unittest.TestCase):
             'chapters': [{'title': 'Step one', 'narration': 'A short card transcript.', 'visual': 'A complete scene.'}],
         }})
         self.flow.update(self.pid, 'approve-plan', {})
-        self.flow.update(self.pid, 'visual', {'visualPackage': local_visual_package(self.flow.read(self.pid))})
+        package = local_visual_package(self.flow.read(self.pid))
+        self.flow.update(self.pid, 'visual', {'visualPackage': package})
         self.flow.update(self.pid, 'approve-visual', {})
         sound = self.flow.update(self.pid, 'sound-aligned', {})
         self.assertEqual(sound['contract']['artifacts']['soundPackage']['status'], 'not-required')
@@ -580,11 +585,11 @@ class WorkflowTest(unittest.TestCase):
             started = self.flow.start(self.pid, 'produce')
         self.assertEqual(started['job']['kind'], 'produce')
 
-    def test_legacy_camera_rules_remain_readable(self):
+    def test_chapter_camera_rules_are_rejected(self):
         package = local_visual_package({'plan': {'chapters': [{'title': 'One'}]}})
-        legacy = [{'shot': 'ch01', 'framing': 'medium wide by default', 'transition': 'cut', 'safeArea': 'central 80 percent'}]
-        package['cameraRules'] = legacy
-        self.assertEqual(validate_visual_package(package)['cameraRules'], legacy)
+        package['cameraRules'] = [{'shot': 'ch01', 'framing': 'medium wide by default', 'transition': 'cut', 'safeArea': 'central 80 percent'}]
+        with self.assertRaises(ValueError):
+            validate_visual_package(package)
 
     def test_local_visual_package_preserves_each_story_character(self):
         state = {'plan': {'chapters': [], 'characters': [
@@ -814,7 +819,7 @@ class WorkflowTest(unittest.TestCase):
         package = local_visual_package(self.flow.read(self.pid))
         for character in package['characters']:
             image_id = save_character_image(self.flow.folder(self.pid), b'\x89PNG\r\n\x1a\n' + character['name'].encode(), '.png')
-            character.update(conceptCandidates=[image_id], selectedConcept=image_id)
+            character.update(conceptCandidates=[image_id], selectedConcept=image_id, designStatus='pending')
         self.flow.update(self.pid, 'visual', {'visualPackage': package})
         self.flow.update(self.pid, 'confirm-character-design', {'characterName': 'Red'})
 
@@ -862,7 +867,7 @@ class WorkflowTest(unittest.TestCase):
         state = self.flow.read(self.pid)
         package = local_visual_package(state)
         image_id = save_character_image(self.flow.folder(self.pid), b'\x89PNG\r\n\x1a\nreference', '.png')
-        package['characters'][0].update(conceptCandidates=[image_id], selectedConcept=image_id, puppetType='beast')
+        package['characters'][0].update(conceptCandidates=[image_id], selectedConcept=image_id, puppetType='beast', designStatus='pending')
         self.flow.update(self.pid, 'visual', {'visualPackage': package})
 
         reloaded = Workflow(self.store).read(self.pid)['contract']['artifacts']['visualPackage']['package']['characters'][0]
@@ -930,7 +935,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(request['visualPackage']['style'], self.flow.read(self.pid)['contract']['artifacts']['visualPackage']['package']['style'])
         self.assertEqual(request['visualPackage']['sets'][0]['layers'][0], 'background')
         self.assertEqual(request['cameraPolicy']['decisionUnit'], 'shot')
-        self.assertEqual(request['cameraPolicy']['legacyChapterRules'], 'preferences-only')
+        self.assertNotIn('legacyChapterRules', request['cameraPolicy'])
         prompt = (self.flow.folder(self.pid) / 'jobs' / started['job']['id'] / 'prompt.txt').read_text()
         self.assertIn('independently for EACH SHOT', prompt)
         self.assertIn('storyboard.md', prompt)
@@ -1024,13 +1029,13 @@ class WorkflowTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, '确认样片'):
                 self.flow.start(self.pid, 'continue')
 
-    def test_legacy_continuation_retry_requires_matching_snapshot(self):
+    def test_continuation_retry_requires_current_approval_receipt(self):
         self.approved_plan(chapters=2)
         self.align_chapters()
         state = self.flow.read(self.pid)
         state.update(artifact={'jobId': 'a' * 32}, artifactStale=False, artifactApproved=True)
-        state['contract']['artifacts']['visualPackage'].update(status='approved', version=1)
-        state['contract']['artifacts']['animatic'].update(status='approved', version=1)
+        state['contract']['artifacts']['visualPackage'].update(status='approved', version=1, approvedAt=1)
+        state['contract']['artifacts']['animatic'].update(status='approved', version=1, approvedAt=1)
         self.flow.write(self.pid, state)
         with patch.object(self.flow, 'available', return_value={'available': True}), patch('workflow.subprocess.Popen'):
             started = self.flow.start(self.pid, 'continue')
@@ -1052,6 +1057,9 @@ class WorkflowTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, '确认样片'):
                 self.flow.start(self.pid, 'continue')
             started['artifactStale'] = False
+            self.flow.write(self.pid, started)
+            started['job']['status'] = 'failed'
+            started['job']['approvedPilotJobId'] = 'a' * 32
             self.flow.write(self.pid, started)
             retried = self.flow.start(self.pid, 'continue')
             self.assertEqual(retried['job']['approvedPilotJobId'], 'a' * 32)
@@ -1196,7 +1204,7 @@ class WorkflowTest(unittest.TestCase):
 
     def test_animatic_gate_requires_audio_and_timings_for_every_chapter(self):
         self.approved_plan(chapters=2)
-        with self.assertRaisesRegex(ValueError, '每章旁白'):
+        with self.assertRaisesRegex(ValueError, '完成所有章节旁白'):
             self.flow.update(self.pid, 'sound-aligned', {})
         self.align_chapters()
         state = self.flow.update(self.pid, 'sound-aligned', {})

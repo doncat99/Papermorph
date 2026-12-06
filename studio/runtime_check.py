@@ -74,7 +74,7 @@ class StaticBook(SimpleHTTPRequestHandler):
         self.send_error(404)
 
 
-async def check(book, report, tier, language, cast_bindings=None, chapter=None, native_review=False, skip_perf=False, scene=None, native_only=False, contract_hash=None, episode_only=False):
+async def check(book, report, tier, language, cast_bindings=None, chapter=None, native_review=False, skip_perf=False, scene=None, native_only=False, contract_hash=None):
     from playwright.async_api import async_playwright
     evidence = {'version': 1, 'passed': False, 'errors': [], 'failures': [], 'pages': [], 'beats': [], 'timelines': [],
                 'scope': 'scene' if native_only else ('chapter' if chapter else 'book'),
@@ -266,7 +266,7 @@ async def check(book, report, tier, language, cast_bindings=None, chapter=None, 
             from native_review import run_review
             receipts = await asyncio.to_thread(
                 run_review, base, native_chapters, report.parent / 'native-review',
-                not skip_perf, None, episode_only, tier=tier, book=book)
+                not skip_perf, None, tier=tier, book=book)
             evidence['nativeReview'] = receipts
             from native_review import tool_fingerprint
             evidence['nativeToolFingerprint'] = tool_fingerprint()
@@ -305,9 +305,8 @@ if __name__ == '__main__':
     parser.add_argument('--scene', help='Scope native evidence to one owned scene/beat')
     parser.add_argument('--native-only', action='store_true', help='Run one scene native evidence pass without chapter-wide host gates')
     parser.add_argument('--contract-hash', help='Immutable worker contract fingerprint attached to native evidence')
-    parser.add_argument('--episode-only', action='store_true', help='Run assembled chapter check and performance profile only; scene evidence belongs to scene workers')
     args = parser.parse_args()
     bindings = json.loads(args.cast_bindings.read_text()) if args.cast_bindings else None
-    result = asyncio.run(check(args.book.resolve(), args.report, args.tier, args.language, bindings, args.chapter, args.native_review, args.skip_perf, args.scene, args.native_only, args.contract_hash, args.episode_only))
+    result = asyncio.run(check(args.book.resolve(), args.report, args.tier, args.language, bindings, args.chapter, args.native_review, args.skip_perf, args.scene, args.native_only, args.contract_hash))
     print(json.dumps(result, ensure_ascii=False))
     raise SystemExit(0 if result['passed'] else 1)

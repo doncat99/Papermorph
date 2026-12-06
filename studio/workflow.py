@@ -16,7 +16,7 @@ import time
 import uuid
 from pathlib import Path
 
-from workflow_contract import migrate, set_artifact, set_stage, validate_visual_package
+from workflow_contract import new_contract, set_artifact, set_stage, validate, validate_visual_package
 from character_concepts import concept_path, generate_character_concepts
 from cast_assets import validate as validate_cast_assets
 from production import codex_session_id
@@ -426,7 +426,8 @@ def local_visual_package(state, feedback=''):
                 'sideView': 'Side view: preserve the same face, silhouette, costume and identifying details as the front view.',
                 'palette': 'Use a restrained storybook palette; preserve the colors named in the approved visual cues.',
                 'costume': 'Use the costume and identifying accessories specified by the approved story and visual cues.',
-                'continuity': 'Keep face, silhouette, palette, costume and identifying accessories consistent in every chapter and shot.'
+                'continuity': 'Keep face, silhouette, palette, costume and identifying accessories consistent in every chapter and shot.',
+                'designStatus': 'pending',
             }
             for character in plan.get('characters', [])
         ],
@@ -599,11 +600,13 @@ class Workflow:
 
     def read(self, pid):
         path = self.folder(pid) / 'workflow.json'
-        state = json.loads(path.read_text()) if path.exists() else {'intake': {}, 'sources': [], 'plan': None, 'planApproved': False, 'artifact': None, 'artifactApproved': False, 'job': {}}
-        migrated = migrate(state)
-        self._refresh_sound_status(pid, migrated)
-        changed = migrated.get('contract') != state.get('contract')
-        job = migrated.get('job') or {}
+        state = json.loads(path.read_text()) if path.exists() else {'intake': {}, 'sources': [], 'plan': None, 'planApproved': False, 'artifact': None, 'artifactApproved': False, 'job': {}, 'contract': new_contract()}
+        if not isinstance(state, dict) or not isinstance(state.get('contract'), dict):
+            raise ValueError('项目缺少当前 Studio workflow contract；旧项目格式不受支持。')
+        validate(state['contract'])
+        self._refresh_sound_status(pid, state)
+        changed = False
+        job = state.get('job') or {}
         if job.get('kind') == 'visual' and job.get('status') == 'failed' and job.get('error', '').startswith('Agent 执行失败'):
             log_path = self.folder(pid) / 'jobs' / job.get('id', '') / 'agent.log'
             try:
@@ -614,32 +617,32 @@ class Workflow:
                 job['failureCode'] = 'upstream_error'
                 job['error'] = ('角色造型暂时没有准备好：模型服务没有完成请求。'
                                 '故事内容和人物清单没有被修改；请使用“重新准备角色造型”，Papermorph 会自动重试一次。')
-                visual = migrated.get('contract', {}).get('artifacts', {}).get('visualPackage', {})
+                visual = state.get('contract', {}).get('artifacts', {}).get('visualPackage', {})
                 visual['failureCode'] = 'upstream_error'
                 visual['error'] = job['error']
                 changed = True
-        visual = migrated.get('contract', {}).get('artifacts', {}).get('visualPackage', {})
+        visual = state.get('contract', {}).get('artifacts', {}).get('visualPackage', {})
         package = visual.get('package') or {}
-        expected_names = {str(item.get('name', '')).strip().casefold() for item in (migrated.get('plan') or {}).get('characters', []) if isinstance(item, dict)}
+        expected_names = {str(item.get('name', '')).strip().casefold() for item in (state.get('plan') or {}).get('characters', []) if isinstance(item, dict)}
         actual_names = {str(item.get('name', '')).strip().casefold() for item in package.get('characters', []) if isinstance(item, dict)}
-        cast_out_of_sync = (migrated.get('intake', {}).get('tier') == 'picture'
-                            and migrated.get('planApproved') and expected_names
+        cast_out_of_sync = (state.get('intake', {}).get('tier') == 'picture'
+                            and state.get('planApproved') and expected_names
                             and actual_names != expected_names)
         cast_invalid = False
-        if (migrated.get('intake', {}).get('tier') == 'picture'
-                and migrated.get('planApproved') and expected_names
+        if (state.get('intake', {}).get('tier') == 'picture'
+                and state.get('planApproved') and expected_names
                 and visual.get('status') in ('ready', 'approved') and isinstance(visual.get('package'), dict)):
             try:
-                validate_visual_package(visual['package'], (migrated.get('plan') or {}).get('characters', []))
+                validate_visual_package(visual['package'], (state.get('plan') or {}).get('characters', []))
             except (TypeError, ValueError, KeyError):
                 cast_invalid = True
         if cast_out_of_sync or cast_invalid:
             visual.update(status='missing', approvedAt=None,
                           error='角色造型需要与已确认故事同步，Studio 正在自动重新准备。')
-            migrated['contract']['stage'] = 'visual'
-            migrated['visualGeneration'] = {'mode': 'concepts_pending', 'status': 'queued', 'updatedAt': time.time()}
+            state['contract']['stage'] = 'visual'
+            state['visualGeneration'] = {'mode': 'concepts_pending', 'status': 'queued', 'updatedAt': time.time()}
             changed = True
-        if (migrated.get('intake', {}).get('tier') == 'picture'
+        if (state.get('intake', {}).get('tier') == 'picture'
                 and visual.get('recovery') == 'story_cast'
                 and package.get('characters')
                 and not any(character.get('conceptCandidates') for character in package['characters'])):
@@ -647,31 +650,31 @@ class Workflow:
             if job.get('resultMode') == 'story_cast_recovery':
                 job.update(status='failed', resultMode=None, failureCode='missing_concepts',
                             error='角色造型图尚未生成，Studio 正在准备补齐。', finished=None)
-            migrated['contract']['stage'] = 'visual'
+            state['contract']['stage'] = 'visual'
             changed = True
         if job.get('kind') == 'cast-designs' and job.get('status') == 'running':
             pass
-        elif (migrated.get('intake', {}).get('tier') == 'picture'
-              and migrated.get('planApproved')
+        elif (state.get('intake', {}).get('tier') == 'picture'
+              and state.get('planApproved')
               and visual.get('status') in ('ready', 'approved')
               and package.get('characters')
               and any(not character.get('conceptCandidates') for character in package['characters'])
               and job.get('kind') == 'visual' and job.get('status') == 'succeeded'
               and job.get('resultMode') != 'story_cast_recovery'
-              and migrated.get('visualGeneration', {}).get('mode') not in ('concepts_pending', 'character_concepts')):
-            migrated['visualGeneration'] = {'mode': 'concepts_pending', 'updatedAt': time.time()}
+              and state.get('visualGeneration', {}).get('mode') not in ('concepts_pending', 'character_concepts')):
+            state['visualGeneration'] = {'mode': 'concepts_pending', 'updatedAt': time.time()}
             changed = True
-        if (migrated.get('intake', {}).get('tier') == 'picture'
-                and migrated.get('planApproved')
+        if (state.get('intake', {}).get('tier') == 'picture'
+                and state.get('planApproved')
                 and package.get('characters')
                 and any(not character.get('conceptCandidates') for character in package['characters'])
                 and not (job.get('kind') == 'cast-designs' and job.get('status') in ('running', 'failed'))
-                and migrated.get('visualGeneration', {}).get('mode') not in ('concepts_pending', 'character_concepts')):
-            migrated['visualGeneration'] = {'mode': 'concepts_pending', 'status': 'queued', 'updatedAt': time.time()}
+                and state.get('visualGeneration', {}).get('mode') not in ('concepts_pending', 'character_concepts')):
+            state['visualGeneration'] = {'mode': 'concepts_pending', 'status': 'queued', 'updatedAt': time.time()}
             changed = True
         if changed:
-            atomic_json(path, migrated)
-        return migrated
+            atomic_json(path, state)
+        return state
 
     def _generate_cast_designs(self, pid, state, job):
         """Create and persist a visual model sheet for every story character."""
@@ -729,13 +732,6 @@ class Workflow:
                 current['job'].update(status='succeeded', finished=time.time(), error='')
                 self.write(pid, current)
 
-    def _recover_failed_cast_visual(self, state):
-        """Compatibility shim intentionally never upgrades text-only recovery to success."""
-        job = state.get('job') or {}
-        if job.get('kind') == 'visual' and job.get('status') == 'failed' and job.get('returnStage') == 'cast':
-            state['contract']['artifacts']['visualPackage'].update(status='missing', approvedAt=None)
-        return False
-
     @staticmethod
     def narration_hash(text):
         return hashlib.sha256(text.encode('utf-8')).hexdigest()
@@ -759,9 +755,7 @@ class Workflow:
         # storyboard.  It is deliberately allowed to differ from the chapter
         # narration: narration is the creative reference, while scene lines
         # are the timing/acting units consumed by Papermorph's scene workers.
-        # Accept stable cast IDs (preferred) and legacy display names for old
-        # projects, but never require a speaker to equal a display name.
-        # These IDs are the same stable IDs Production uses in castOptions.
+        # Speaker references use the current stable cast IDs.
         cast_ids = {f'cast-{index:02d}'.casefold()
                     for index, character in enumerate((state.get('plan') or {}).get('characters', []), start=1)
                     if isinstance(character, dict)}
@@ -800,7 +794,7 @@ class Workflow:
                         or not line['text'].strip()):
                     raise ValueError(f'{scene_id} 的台词必须有唯一 line ID 和文本')
                 speaker = line.get('speakerId')
-                if speaker is not None and (not isinstance(speaker, str) or speaker.strip().casefold() not in cast_ids):
+                if speaker is not None and (not isinstance(speaker, str) or speaker not in cast_ids):
                     raise ValueError(f'{scene_id}/{line["lineId"]} 的 speaker ID 无效')
                 line_ids.add(line['lineId'])
                 clean_lines.append({'lineId': line['lineId'], 'text': line['text'].strip(), 'speakerId': speaker})
@@ -1334,21 +1328,6 @@ class Workflow:
             retry_source_id = (previous_job.get('id') if previous_job.get('kind') == kind
                                and previous_job.get('status') in ('failed', 'interrupted', 'cancelled') else '')
             pilot_id = (state.get('artifact') or {}).get('jobId')
-            # Older continuation jobs cleared approval before writing their snapshot.
-            # Their successful admission proves approval only for that exact snapshot.
-            if (kind == 'continue' and previous_job.get('kind') == 'continue'
-                    and previous_job.get('status') in ('failed', 'interrupted', 'cancelled')
-                    and not previous_job.get('approvedPilotJobId') and pilot_id):
-                snapshot_path = self.folder(pid) / 'jobs' / previous_job.get('id', '') / 'snapshot.json'
-                try:
-                    snapshot = json.loads(snapshot_path.read_text())
-                except (OSError, ValueError):
-                    snapshot = {}
-                if ((snapshot.get('artifact') or {}).get('jobId') == pilot_id
-                        and snapshot.get('job', {}).get('kind') == 'continue'
-                        and snapshot.get('job', {}).get('id') == previous_job.get('id')
-                        and all(snapshot.get(k) == state.get(k) for k in ('plan', 'intake', 'sources'))):
-                    previous_job['approvedPilotJobId'] = pilot_id
             retrying_continuation = (previous_job.get('kind') == 'continue'
                                      and previous_job.get('status') in ('failed', 'interrupted', 'cancelled')
                                      and previous_job.get('approvedPilotJobId') == pilot_id and bool(pilot_id))
@@ -1628,11 +1607,6 @@ class Workflow:
         report = folder / 'runtime-check.json'
         report.unlink(missing_ok=True)
         command = ['uv', 'run', '--with', 'playwright==1.58.0', '--with', 'pillow', '--with', 'numpy', 'python', str(ROOT / 'studio/runtime_check.py'), '--book', str(book), '--report', str(report), '--tier', state['intake']['tier'], '--language', state['intake']['language'], '--native-review']
-        if state['intake']['tier'] == 'picture':
-            # Picture-book scene workers own strip, shots, cuts, still and
-            # playlog evidence. The coordinator checks assembled chapters and
-            # profiles each chapter once; other tiers keep their native matrix.
-            command += ['--episode-only']
         if cast_bindings:
             command += ['--cast-bindings', str(cast_evidence)]
         if chapter:
@@ -1817,10 +1791,7 @@ class Workflow:
                             with log_path.open('rb') as stream:
                                 stream.seek(log_offset)
                                 delta = stream.read(131072).decode('utf-8', errors='replace')
-                            found_id = next((m.group(1) for m in re.finditer(r'"type"\s*:\s*"thread.started"[^\n]*?"(?:thread_id|session_id)"\s*:\s*"([0-9a-fA-F-]{36})"', delta)), None)
-                            if not found_id:
-                                match = re.search(r'\bsession id:\s*([0-9a-fA-F-]{36})\b', delta)
-                                found_id = match.group(1) if match else None
+                            found_id = next((m.group(1) for m in re.finditer(r'"type"\s*:\s*"thread.started"[^\n]*?"thread_id"\s*:\s*"([0-9a-fA-F-]{36})"', delta)), None)
                         except OSError:
                             found_id = None
                         if found_id:
@@ -1849,9 +1820,8 @@ class Workflow:
                 changed = changed_paths(input_snapshot, output_snapshot)
                 invocation_usage = usage_totals(log_path, log_offset)
                 cumulative_after = usage_add(cumulative_before, invocation_usage)
-                match = re.search(r'"type"\s*:\s*"thread.started"[^\n]*?"(?:thread_id|session_id)"\s*:\s*"([0-9a-fA-F-]{36})"', text)
-                legacy_match = re.search(r'\bsession id:\s*([0-9a-fA-F-]{36})\b', text)
-                found_id = match.group(1) if match else legacy_match.group(1) if legacy_match else session_id
+                match = re.search(r'"type"\s*:\s*"thread.started"[^\n]*?"thread_id"\s*:\s*"([0-9a-fA-F-]{36})"', text)
+                found_id = match.group(1) if match else session_id
                 if found_id:
                     session_id = found_id
                     if not session_cwd:
@@ -1967,9 +1937,9 @@ class Workflow:
                      # production.py rejects any worker or generated storyboard
                      # that does not carry this fingerprint/content.
                      'approvedStoryboard': copy.deepcopy(state.get('approvedStoryboard')),
-                     'cameraPolicy': {'decisionUnit': 'shot', 'preferences': 'visualPackage.cameraRules', 'legacyChapterRules': 'preferences-only', 'storyboardFields': ['scene', 'shot', 'framing', 'motion', 'transition', 'motivation', 'timing'], 'safeArea': 'required'},
+                     'cameraPolicy': {'decisionUnit': 'shot', 'preferences': 'visualPackage.cameraRules', 'storyboardFields': ['scene', 'shot', 'framing', 'motion', 'transition', 'motivation', 'timing'], 'safeArea': 'required'},
                      'narrationPolicy': {'sourceRole': 'reference', 'finalRole': 'creative-script', 'timingAuthority': 'generated-audio-and-word-timings', 'allowSourceAudioReuse': False}}
-            if job['kind'] in ('produce', 'revise', 'continue') and requires_narration_alignment(state):
+            if job['kind'] in ('produce', 'revise', 'continue') and requires_narration_alignment(state) and not requires_scene_sound_manifest(state):
                 narration_root = self.folder(pid) / 'narration'
                 narration_assets = []
                 for index, chapter in enumerate(state['plan']['chapters']):

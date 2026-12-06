@@ -609,11 +609,6 @@ function renderVisualSection(title, value, kind, editable=false, running=false) 
     const title=document.createElement('strong');title.textContent=t('visual.camera.projectTitle');
     const copy=document.createElement('p');copy.textContent=t('visual.camera.scopeHint');
     const terms=document.createElement('small');terms.textContent=t('visual.camera.terms');guide.append(title,copy,terms);card.append(guide);
-    const legacy=Array.isArray(value)&&value.some(item=>item.scope!=='per-shot');
-    if(legacy){
-      const notice=document.createElement('p');notice.className='help';notice.textContent=t('visual.camera.legacy');card.append(notice);
-      if(editable){const reset=document.createElement('button');reset.type='button';reset.textContent=t('visual.camera.reset');reset.disabled=running||busy;reset.onclick=()=>{visualDraft=collectVisualPackage();visualDraft.cameraRules=[{name:'Whole-book camera direction',scope:'per-shot',framing:'AI decides per shot',motion:'AI decides per shot',transition:'AI decides per shot',safeArea:'Keep faces, captions and key props inside the central 80 percent'}];renderWorkflow();};card.append(reset);}
-    }
     const hint=document.createElement('p');hint.className='help';hint.textContent=t('visual.camera.referenceHint');card.append(hint);
   }
   if(kind==='sets' && editable) {
@@ -1050,10 +1045,7 @@ function renderWorkflow() {
     const label=t(`production.phase.${step.phase||step.label}`);
     const resumed=step.resumeMode==='session'?'production.sessionResume':step.resumeMode==='files'?'production.fileResume':'';
     item.textContent=(step.chapter?t('production.chapter',{number:step.chapter})+' · ':'')+label+' · '+t(`production.state.${step.status}`)+(step.reusedFrom?' · '+t('production.reused'):resumed?' · '+t(resumed):'');
-    // A legacy pilot that needs rebuilding is an actionable warning, not a
-    // failed production step. Keep the original artifact visible while the
-    // current run rebuilds it under the new contract.
-    item.dataset.state=step.status==='succeeded'?'done':step.status==='running'?'active':step.status==='needs-rebuild'?'needs-rebuild':'failed';
+    item.dataset.state=step.status==='succeeded'?'done':step.status==='running'?'active':'failed';
     if(step.status==='running') item.setAttribute('aria-current','step');
     stepList.append(item);
   }

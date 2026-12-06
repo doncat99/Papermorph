@@ -47,16 +47,14 @@ def exported_audio_measurement(export_output):
     }
 
 
-def run_review(base, chapters, output, include_perf=True, scene=None, episode_only=False,
+def run_review(base, chapters, output, include_perf=True, scene=None,
                tier='picture', book=None):
     """Collect native evidence at exactly one ownership level.
 
     Scene workers own strip, representative frames, scene cut boundaries,
     still-motion measurements, and their scene playlog. The coordinator owns
     the assembled chapter check, the chapter cut sheet used for review, and
-    the single post-assembly performance profile. ``episode_only`` remains a
-    compatibility argument. Picture-book coordinators always use episode
-    scope, even when older callers omit the flag.
+    the single post-assembly performance profile.
     """
     output.mkdir(parents=True, exist_ok=True)
     receipts = []

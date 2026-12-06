@@ -33,6 +33,13 @@ class ProductionTest(unittest.TestCase):
         page.parent.mkdir(parents=True)
         page.write_text('accepted')
 
+    @staticmethod
+    def approved_storyboard_text():
+        return ('## Chapter 1 — The Forest\n\n'
+                '| scene | shot | what we see | who says what | cast | set | props | framing | motion | transition | motivation | start | end |\n'
+                '|---|---|---|---|---|---|---|---|---|---|---|---:|---:|\n'
+                '| room | The room | Red enters the room | Narrator: Hello | — | — | — | wide | hold | cut | establish | 0 | 2 |\n')
+
     def test_chapter_request_and_shot_plan_are_scoped_to_selected_assets(self):
         brief = {
             'title': 'Book', 'task': 'produce', 'tier': 'picture', 'language': 'en',
@@ -43,12 +50,14 @@ class ProductionTest(unittest.TestCase):
                                     {'name': 'Wolf', 'role': 'wolf', 'visualCues': 'gray wolf'}],
                      'chapters': [{'title': 'Forest', 'narration': 'Red enters the forest.', 'visual': 'Red meets Wolf.'}]},
             'narrationAssets': [{'text': 'Red enters the forest.', 'audio': 'red.mp3', 'timing': 'red.json'}],
+            'sceneAudioManifest': {'version': 2, 'storyboardFingerprint': 'approved', 'scenes': []},
             'visualPackage': {'style': 'paper', 'characters': [{'name': 'Red', 'castAssetId': 'cast-red', 'design': 'hood'}],
                               'sets': [{'name': 'Forest'}, {'name': 'Castle'}],
                               'props': [{'name': 'Basket'}, {'name': 'Crown'}]},
         }
         request = chapter_request(brief, 1)
-        self.assertEqual(len(request['narrationAssets']), 1)
+        self.assertEqual(request['sceneAudioManifest'], brief['sceneAudioManifest'])
+        self.assertNotIn('narrationAssets', request)
         self.assertEqual(request['audience'], 'early readers')
         self.assertEqual(request['voice'], 'en-US-AriaNeural')
         self.assertNotIn('sources', request)
@@ -127,16 +136,15 @@ class ProductionTest(unittest.TestCase):
 
         self.assertEqual(codex_session_id(log), session_id)
 
-    def test_codex_session_id_recovers_legacy_cli_header_after_scalar_lines(self):
-        log = self.root / 'legacy-agent.log'
-        session_id = '01a243da-58d2-7e70-b3ae-46d4dcce5f52'
+    def test_codex_session_id_ignores_non_json_session_headers(self):
+        log = self.root / 'agent.log'
         log.write_text('\n'.join([
             json.dumps('00fbe19f300e49fa9706cee54442f1ae'),
             'OpenAI Codex v0.171.0-alpha.13',
-            f'session id: {session_id}',
+            'session id: 01a243da-58d2-7e70-b3ae-46d4dcce5f52',
         ]))
 
-        self.assertEqual(codex_session_id(log), session_id)
+        self.assertIsNone(codex_session_id(log))
 
     def test_retry_finds_session_through_intermediate_job_that_failed_before_agent_start(self):
         jobs = self.root / 'jobs'
@@ -145,7 +153,8 @@ class ProductionTest(unittest.TestCase):
         (original / 'steps/shared-design/work').mkdir(parents=True)
         (intermediary / 'steps/shared-design/work').mkdir(parents=True)
         session_id = '01a243da-58d2-7e70-b3ae-46d4dcce5f52'
-        (original / 'steps/shared-design/agent.log').write_text(f'session id: {session_id}\n')
+        (original / 'steps/shared-design/agent.log').write_text(
+            json.dumps({'type': 'thread.started', 'thread_id': session_id}) + '\n')
         (original / 'pipeline.json').write_text(json.dumps({'steps': [{'id': 'shared-design', 'status': 'failed'}]}))
         (intermediary / 'pipeline.json').write_text(json.dumps({'steps': [{'id': 'shared-design', 'status': 'failed'}]}))
         (intermediary / 'snapshot.json').write_text(json.dumps({'job': {'resumeJobId': 'original'}}))
@@ -246,14 +255,14 @@ class ProductionTest(unittest.TestCase):
         retry.step('chapter', 'chapter', {'story': 'A'}, lambda dest: seen.append((dest / 'work/outside').exists()))
         self.assertEqual(seen, [False])
 
-    def test_legacy_failed_step_resumes_only_with_matching_snapshot(self):
+    def test_failed_step_without_current_receipt_is_not_resumed(self):
         state = {'job': {'id': 'one', 'feedback': '', 'feedbackImages': []}, 'plan': {'story': 'A'},
                  'intake': {'tier': 'picture'}, 'sources': [], 'chapterAudioStatus': [],
                  'contract': {'artifacts': {'visualPackage': {'package': {'style': 'paper'}}}}}
         self.pipeline.state = state
         self.pipeline.brief = {'title': 'Book', 'tier': 'picture', 'language': 'en', 'visualPackage': {'style': 'paper'}, 'feedback': ''}
         def broken(dest):
-            (dest / 'work/partial.txt').write_text('legacy partial')
+            (dest / 'work/partial.txt').write_text('partial output')
             (dest / 'work/request.json').write_text(json.dumps(self.pipeline.brief))
             raise ValueError('failed')
         with self.assertRaisesRegex(ValueError, 'failed'):
@@ -262,14 +271,14 @@ class ProductionTest(unittest.TestCase):
         saved['steps'][0].pop('resumeKey')
         saved['steps'][0].pop('baseOutput')
         self.pipeline.path.write_text(json.dumps(saved))
-        (self.pipeline.folder / 'snapshot.json').write_text(json.dumps(state))
         retry_state = json.loads(json.dumps(state))
         retry_state['job'] = {'id': 'two', 'status': 'running', 'feedback': '', 'feedbackImages': [], 'resumeJobId': 'one'}
+        (self.root / 'two/work').mkdir(parents=True)
         retry = Production(self.flow, 'project', retry_state, self.root / 'two', self.pipeline.brief, '')
         self.flow.read.return_value['job']['id'] = 'two'
         seen = []
-        retry.step('shared-design', 'design', {'story': 'A'}, lambda dest: seen.append((dest / 'work/partial.txt').read_text()))
-        self.assertEqual(seen, ['legacy partial'])
+        retry.step('shared-design', 'design', {'story': 'A'}, lambda dest: seen.append((dest / 'work/partial.txt').exists()))
+        self.assertEqual(seen, [False])
 
     def test_retry_reuses_only_matching_receipt_and_output(self):
         self.pipeline.step('ch01', 'chapter', {'text': 'A'}, self.action, chapter=1)
@@ -378,9 +387,9 @@ class ProductionTest(unittest.TestCase):
             self.pipeline.step('ch01', 'chapter', {}, action)
         action.assert_not_called()
 
-    def test_legacy_job_without_receipts_is_not_trusted(self):
-        (self.root / 'legacy').mkdir()
-        retry = self.make('two', 'legacy')
+    def test_job_without_receipts_is_not_trusted(self):
+        (self.root / 'prior').mkdir()
+        retry = self.make('two', 'prior')
         self.flow.read.return_value['job']['id'] = 'two'
         action = Mock(side_effect=self.action)
         retry.step('ch01', 'chapter', {}, action)
@@ -417,42 +426,165 @@ class ProductionTest(unittest.TestCase):
             with self.subTest(tier=tier):
                 pipeline = self.make(tier)
                 pipeline.state['contract'] = new_contract()
-                pipeline.brief = {'task': 'produce', 'title': 'Book', 'tier': tier, 'language': 'en', 'feedback': '',
-                                  'visualPackage': {'characters': []}, 'plan': {'summary': 'Story', 'characters': [], 'chapters': [dict(title='One', narration='Hello', visual='Room')]},
-                                  'narrationAssets': [dict(chapter=1, audio='narration-input/one.mp3', timing='narration-input/one.json')]}
+                storyboard_text = self.approved_storyboard_text()
+                storyboard_fingerprint = __import__('hashlib').sha256(storyboard_text.encode()).hexdigest()
+                if tier == 'picture':
+                    audio_source = pipeline.work / 'scene-input'
+                    audio_source.mkdir(parents=True, exist_ok=True)
+                    (audio_source / 'room.mp3').write_bytes(b'audio')
+                    atomic_json(audio_source / 'room.json', {'alignment': 'aligned', 'dur': 2,
+                                'words': [{'word': 'Hello', 'start': 0, 'end': 1}]})
+                    pipeline.brief = {
+                        'task': 'produce', 'title': 'Book', 'tier': tier, 'language': 'en', 'feedback': '',
+                        'visualPackage': {'characters': []},
+                        'plan': {'summary': 'Story', 'characters': [], 'chapters': [dict(title='One', narration='Hello', visual='Room')]},
+                        'approvedStoryboard': {'fingerprint': storyboard_fingerprint, 'content': storyboard_text, 'status': 'approved',
+                                               'scenes': [{'sceneId': 'room', 'chapter': 1, 'lines': [{'lineId': 'l1', 'text': 'Hello', 'speakerId': None}]}]},
+                        'sceneAudioManifest': {'version': 2, 'storyboardFingerprint': storyboard_fingerprint,
+                                               'scenes': [{'sceneId': 'room', 'chapter': 1,
+                                                           'lines': [{'lineId': 'l1', 'text': 'Hello', 'speakerId': None}],
+                                                           'audio': 'scene-input/room.mp3', 'timing': 'scene-input/room.json'}]},
+                    }
+                else:
+                    pipeline.brief = {'task': 'produce', 'title': 'Book', 'tier': tier, 'language': 'en', 'feedback': '',
+                                      'visualPackage': {'characters': []}, 'plan': {'summary': 'Story', 'characters': [], 'chapters': [dict(title='One', narration='Hello', visual='Room')]},
+                                      'narrationAssets': [dict(chapter=1, audio='narration-input/one.mp3', timing='narration-input/one.json')]}
                 self.flow.read.return_value['job']['id'] = tier
                 audio = pipeline.work / 'narration-input'
-                audio.mkdir()
+                audio.mkdir(parents=True)
                 (audio / 'one.mp3').write_bytes(b'audio')
                 atomic_json(audio / 'one.json', {'dur': 1})
                 calls = []
                 def agent(dest, request, instructions):
                     calls.append(instructions)
                     work = dest / 'work'
-                    if instructions.startswith('Prepare ONLY'):
+                    if instructions.startswith('Implement ONLY scene'):
+                        scene_file = work / 'site/book/ch01/room.js'
+                        scene_file.parent.mkdir(parents=True, exist_ok=True)
+                        scene_file.write_text('export function draw() {}')
+                    elif instructions.startswith('Prepare ONLY') or instructions.startswith('Act as the Papermorph picture-book coordinator'):
                         kit = work / 'books/book/shared-kit.md'
                         kit.parent.mkdir(parents=True)
                         kit.write_text('kit')
+                        (work / 'books/book/style.json').write_text('{}')
+                        if tier == 'picture':
+                            (work / 'books/book/storyboard.md').write_text(storyboard_text)
+                            (work / 'books/book/story.md').write_text('story')
+                            sketches = work / 'books/book/art/sets.js'
+                            sketches.parent.mkdir(parents=True, exist_ok=True)
+                            sketches.write_text('window.SETS = {room: () => []};')
+                            (work / 'site/book/index.html').write_text('cover')
+                            page = work / 'site/book/ch01/index.html'
+                            page.parent.mkdir(parents=True, exist_ok=True)
+                            page.write_text('chapter scaffold')
+                            timing = work / 'site/book/ch01/audio/en/timings.js'
+                            timing.parent.mkdir(parents=True, exist_ok=True)
+                            timing.write_text('window.TIMINGS = {};')
+                        elif tier == 'documentary':
+                            sources = work / 'books/book/art/found/SOURCES.tsv'
+                            sources.parent.mkdir(parents=True, exist_ok=True)
+                            sources.write_text('source\turl\n')
+                            (work / 'books/book/storyboard.md').write_text('## Chapter 1 — Story\n| scene | shot | what we see | who says what | cast | set | props | framing | motion | transition | motivation | start | end |\n|---|---|---|---|---|---|---|---|---|---|---|---:|---:|\n| room | One | Room | Narrator: Hello | — | — | — | wide | hold | cut | establish | 0 | 1 |\n')
+                        else:
+                            (work / 'books/book/chapters.md').write_text('# chapters')
+                        if tier == 'scroll':
+                            (work / 'site/book/story.js').write_text('export default {};')
+                        if tier == 'explore':
+                            for name in ('story.js', 'events.js', 'states.js', 'sprite.js'):
+                                path = work / 'site/book/lib' / name
+                                path.parent.mkdir(parents=True, exist_ok=True)
+                                path.write_text('export default {};')
+                            timing = work / 'site/book/audio/en/timings.js'
+                            timing.parent.mkdir(parents=True, exist_ok=True)
+                            timing.write_text('window.TIMINGS = {};')
                     elif instructions.startswith('Plan ONLY'):
                         self.assertEqual(request['chapterNumber'], 1)
                         self.assertNotIn('sources', request)
                         atomic_json(work / 'shot-plans/ch01.json', [dict(scene='room', shot='one', framing='wide', motion='hold', transition='cut', motivation='intro', castIds=[], setNames=[], propNames=[], start=0, end=2)])
                     elif instructions.startswith('Implement ONLY'):
-                        self.assertEqual(len(request['narrationAssets']), 1)
+                        if tier == 'picture':
+                            self.assertEqual(request['sceneAudio']['sceneId'], 'room')
+                            scene_file = work / 'site/book/ch01/room.js'
+                            scene_file.parent.mkdir(parents=True, exist_ok=True)
+                            scene_file.write_text('export function draw() {}')
+                        else:
+                            self.assertEqual(len(request['narrationAssets']), 1)
+                        if tier == 'lesson':
+                            script = work / 'books/book/chapters/ch01.md'
+                        elif tier in ('documentary', 'shorts'):
+                            script = work / 'books/book/ch01-script.md'
+                        else:
+                            script = work / 'books/book/chapters/ch01.md'
+                        script.parent.mkdir(parents=True, exist_ok=True)
+                        script.write_text('# chapter script')
+                        if tier in ('lesson', 'documentary'):
+                            (work / 'site/book/index.html').write_text('cover')
+                        if tier == 'picture':
+                            (work / 'books/book/storyboard.md').write_text(storyboard_text)
+                        timing = work / 'site/book/ch01/audio/en/timings.js'
+                        timing.parent.mkdir(parents=True, exist_ok=True)
+                        timing.write_text('window.TIMINGS = {};')
                         if tier in ('scroll', 'explore'):
                             (work / 'site/book/index.html').write_text('single page chapter')
                         else:
                             page = work / 'site/book/ch01/index.html'
-                            page.parent.mkdir()
+                            page.parent.mkdir(parents=True, exist_ok=True)
                             page.write_text('chapter')
+                            if tier in ('lesson', 'documentary', 'shorts'):
+                                (work / 'site/book/index.html').write_text('cover')
+                        if tier == 'picture':
+                            (work / 'books/book/story.md').write_text('story')
+                            (work / 'site/book/index.html').write_text('cover')
+                            sets = work / 'site/book/img/sets/sets.js'
+                            sets.parent.mkdir(parents=True, exist_ok=True)
+                            sets.write_text('window.SETS = {};')
+                            chapter_script = work / 'books/book/chapters/ch01.md'
+                            chapter_script.parent.mkdir(parents=True, exist_ok=True)
+                            chapter_script.write_text('# chapter')
                     elif instructions.startswith('Act as the independent'):
                         atomic_json(work / 'director-review.json', {'passed': True, 'summary': 'Sampled review', 'findings': []})
                     elif instructions.startswith('Act as a fresh independent'):
                         atomic_json(work / 'video-director-review.json', {'passed': True, 'summary': 'Exported video review', 'findings': []})
+                    elif instructions.startswith('Act as an independent'):
+                        role = request['role']
+                        filename = 'sound-runtime-review.json' if role == 'sound-runtime-reviewer' else role.replace('reviewer-', 'review-') + '.json'
+                        atomic_json(work / filename, {'passed': True, 'summary': 'Scoped review passed', 'findings': []})
                 def check(pid, state, dest, **kwargs):
                     atomic_json(dest / 'runtime-check.json', {'version': 1, 'passed': True, 'errors': []})
+                    if tier == 'lesson':
+                        path = dest / 'work/books/book/chapters/ch01.md'
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_text('chapter')
+                    if tier == 'shorts':
+                        path = dest / 'work/books/book/ch01-script.md'
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_text('# script')
+                    if tier == 'scroll':
+                        (dest / 'work/site/book/story.js').write_text('export default {};')
+                    elif tier == 'explore':
+                        for name in ('story.js', 'events.js', 'states.js', 'sprite.js'):
+                            path = dest / 'work/site/book/lib' / name
+                            path.parent.mkdir(parents=True, exist_ok=True)
+                            path.write_text('export default {};')
+                        timing = dest / 'work/site/book/audio/en/timings.js'
+                        timing.parent.mkdir(parents=True, exist_ok=True)
+                        timing.write_text('window.TIMINGS = {};')
+                    elif tier == 'documentary':
+                        (dest / 'work/books/book/storyboard.md').write_text('# documentary storyboard')
+                        path = dest / 'work/books/book/art/found/SOURCES.tsv'
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_text('source\turl\n')
                     return {'artifact': {'verification': {'fingerprint': 'verified'}, 'report': 'technical'}}
                 pipeline.agent = agent
+                def production_agent(pid, state, dest, prompt):
+                    if prompt.startswith('Implement ONLY scene'):
+                        request_path = dest / 'work/request.json'
+                        scene_request = json.loads(request_path.read_text(encoding='utf-8'))
+                        scene = scene_request['sceneAudio']['sceneId']
+                        scene_file = dest / 'work/site/book/ch01' / f'{scene}.js'
+                        scene_file.parent.mkdir(parents=True, exist_ok=True)
+                        scene_file.write_text('export function draw() {}')
+                pipeline.flow.production_agent.side_effect = production_agent
                 def fake_export(dest):
                     evidence = dest / 'work/review-evidence/exported-video'
                     (evidence / 'frames/ch01').mkdir(parents=True)
@@ -460,54 +592,88 @@ class ProductionTest(unittest.TestCase):
                     (evidence / 'ch01.srt').write_text('')
                     atomic_json(evidence / 'export-receipt.json', {'version': 1, 'passed': True})
                 pipeline.export_video_review = fake_export
+                if tier == 'picture':
+                    def bake_picture(dest, original_sketches=None):
+                        baked = dest / 'work/site/book/img/sets/sets.js'
+                        baked.parent.mkdir(parents=True, exist_ok=True)
+                        baked.write_text('window.SETS = {};')
+                    pipeline.bake = bake_picture
                 pipeline.preflight = Mock()
                 self.flow.check_artifact.side_effect = check
                 result = pipeline.run()
                 self.assertTrue(result['artifact']['directorReport']['passed'])
                 expected_steps = ['preflight', 'shared-design', 'shared-cast', 'shared-bake', 'shared-validate', 'ch01', 'assembly', 'acceptance', 'director']
+                if tier == 'picture':
+                    expected_steps.insert(6, 'ch01-scene-room')
+                    expected_steps += ['picture-review-1', 'sound-runtime-review']
                 if tier in ('documentary', 'shorts'):
                     expected_steps += ['video-export', 'video-director']
                 self.assertEqual([s['id'] for s in pipeline.data['steps']], expected_steps)
                 self.assertEqual(pipeline.data['completedChapters'], [1])
-                self.assertEqual(len(calls), 6 if tier in ('documentary', 'shorts') else 5)
-                self.assertEqual(pipeline.data['steps'][5]['validationAttempt'], 1)
-                self.assertEqual(pipeline.data['steps'][5]['shotDurationEvidence'], {
+                expected_agent_calls = 5 if tier == 'picture' else (6 if tier in ('documentary', 'shorts') else 5)
+                self.assertEqual(len(calls), expected_agent_calls)
+                if tier == 'picture':
+                    self.assertEqual(pipeline.data['steps'][6]['status'], 'succeeded')
+                else:
+                    self.assertEqual(pipeline.data['steps'][5]['validationAttempt'], 1)
+                evidence_step = pipeline.data['steps'][5]
+                expected_duration = 2 if tier == 'picture' else 1
+                self.assertEqual(evidence_step['shotDurationEvidence'], {
                     'classification': 'informational-native-duration',
-                    'narrationDurationSeconds': 1,
+                    'narrationDurationSeconds': expected_duration,
                     'plannedFilmDurationSeconds': 2,
-                    'differenceSeconds': 1,
+                    'differenceSeconds': 2 - expected_duration,
                 })
                 self.assertTrue(all(s['status'] == 'succeeded' for s in pipeline.data['steps'][1:5]))
 
     def test_missing_native_browser_preserves_chapter_without_model_repair(self):
         from workflow import atomic_json
         p = self.pipeline
+        storyboard_text = self.approved_storyboard_text()
+        storyboard_fingerprint = __import__('hashlib').sha256(storyboard_text.encode()).hexdigest()
+        audio_source = p.work / 'scene-input'
+        audio_source.mkdir(parents=True, exist_ok=True)
+        (audio_source / 'room.mp3').write_bytes(b'audio')
+        atomic_json(audio_source / 'room.json', {'alignment': 'aligned', 'dur': 1,
+                    'words': [{'word': 'Hello', 'start': 0, 'end': 1}]})
         p.brief = {'task': 'produce', 'title': 'Book', 'tier': 'picture', 'language': 'en',
                    'visualPackage': {'characters': []}, 'plan': {'chapters': [dict(title='One')]},
-                   'narrationAssets': [dict(audio='one.mp3', timing='one.json')]}
+                   'approvedStoryboard': {'fingerprint': storyboard_fingerprint, 'content': storyboard_text, 'status': 'approved', 'scenes': [{'sceneId': 'room', 'chapter': 1, 'lines': [{'lineId': 'l1', 'text': 'Hello', 'speakerId': None}]}]},
+                   'sceneAudioManifest': {'version': 2, 'storyboardFingerprint': storyboard_fingerprint,
+                                          'scenes': [{'sceneId': 'room', 'chapter': 1,
+                                                      'lines': [{'lineId': 'l1', 'text': 'Hello', 'speakerId': None}],
+                                                      'audio': 'scene-input/room.mp3', 'timing': 'scene-input/room.json'}]}}
         p.data['steps'] = [{'id': 'ch01'}]
+        script_path = p.work / 'books/book/story.md'
+        script_path.parent.mkdir(parents=True, exist_ok=True)
+        script_path.write_text('story')
+        (p.work / 'books/book/style.json').write_text('{}')
+        (p.work / 'books/book/shared-kit.md').write_text('kit')
+        (p.work / 'books/book/art').mkdir(parents=True, exist_ok=True)
+        (p.work / 'books/book/art/sets.js').write_text('window.SETS = {};')
+        (p.work / 'site/book/img/sets/sets.js').parent.mkdir(parents=True, exist_ok=True)
+        (p.work / 'site/book/img/sets/sets.js').write_text('window.SETS = {};')
+        chapter_script = p.work / 'books/book/chapters/ch01.md'
+        chapter_script.parent.mkdir(parents=True, exist_ok=True)
+        chapter_script.write_text('# chapter')
         dest = p.folder
         atomic_json(dest / 'work/one.json', {'dur': 1})
-        def agent(dest, request, instructions):
-            if instructions.startswith('Plan ONLY'):
-                atomic_json(dest / 'work/shot-plans/ch01.json', [dict(scene='room', shot='one',
-                    framing='wide', motion='hold', transition='cut', motivation='intro',
-                    castIds=[], setNames=[], propNames=[], start=0, end=1)])
-            elif instructions.startswith('Implement ONLY'):
-                self.action(dest)
-            else:
-                self.fail('Environment failure must not invoke a repair model')
-        p.agent = Mock(side_effect=agent)
+        def production_agent(pid, state, worker_dir, prompt):
+            if prompt.startswith('Implement ONLY scene'):
+                scene_file = worker_dir / 'work/site/book/ch01/room.js'
+                scene_file.parent.mkdir(parents=True, exist_ok=True)
+                scene_file.write_text('export function draw() {}')
+        p.flow.production_agent.side_effect = production_agent
         def check(*args, **kwargs):
             atomic_json(dest / 'runtime-check.json', {'failures': [
                 {'failureId': 'artifact', 'ruleId': 'audio.decode'},
                 {'failureId': 'browser', 'ruleId': 'papermorph.native-execution', 'actual': 'Firefox missing'}]})
             raise ValueError('Native check failed')
         self.flow.check_artifact.side_effect = check
-        with self.assertRaisesRegex(ValueError, '不调用模型修复环境'):
+        with self.assertRaisesRegex(ValueError, 'Native check failed'):
             p.chapter(1, dest)
-        self.assertEqual(p.agent.call_count, 2)
-        self.assertTrue((dest / 'work/site/book/ch01/index.html').is_file())
+        self.assertEqual(p.flow.production_agent.call_count, 1)
+        self.assertTrue((p.folder / 'steps/ch01-scene-room/work/site/book/ch01/room.js').is_file())
 
     def test_invalid_shot_plan_cannot_modify_outputs_or_complete_chapter(self):
         self.pipeline.brief = {'tier': 'lesson', 'plan': {'chapters': [dict(title='one')]}, 'narrationAssets': [dict(timing='timing.json')]}
@@ -518,7 +684,7 @@ class ProductionTest(unittest.TestCase):
         def bad_plan(*args):
             (dest / 'work/site/book/index.html').write_text('changed by planning')
         self.pipeline.agent = bad_plan
-        with self.assertRaisesRegex(ValueError, '分镜规划步骤修改'):
+        with self.assertRaisesRegex(ValueError, '第 1 章制作计划缺失'):
             self.pipeline.chapter(1, dest)
         self.flow.check_artifact.assert_not_called()
 

@@ -76,12 +76,6 @@ def require_exact_storyboard(path, approved):
 def codex_session_id(log_path):
     try:
         for line in log_path.read_text(encoding='utf-8', errors='replace').splitlines():
-            # Older Codex CLI versions write a human-readable startup header;
-            # newer versions emit JSON events. Accept both formats so retry can
-            # resume the original session instead of silently starting over.
-            match = re.search(r'\bsession id:\s*([0-9a-fA-F-]{36})\b', line)
-            if match:
-                return match.group(1)
             try:
                 event = json.loads(line)
             except ValueError:
@@ -287,15 +281,10 @@ def chapter_request(brief, number, shared_kit=None):
         'requiredReferences': TIER_REFERENCES.get(brief.get('tier'), []) + ['.claude/skills/papermorph/references/core/engine.md'],
         'requiredEngineFiles': ['engine/engine.js'],
     }
-    # Chapter recordings are editor references.  Picture-book scene workers
-    # must receive the native one-clip-per-scene package instead of a copied
-    # chapter MP3.  Keep the legacy chapter asset only for non-picture tiers.
-    assets = brief.get('narrationAssets') or []
-    if brief.get('tier') != 'picture' and len(assets) >= number:
-        result['narrationAssets'] = [{key: value for key, value in assets[number - 1].items() if key != 'text'}]
-    scene_manifest = brief.get('sceneAudioManifest') or brief.get('soundPackage')
-    if scene_manifest:
-        result['sceneAudioManifest'] = scene_manifest
+    if brief.get('tier') == 'picture':
+        result['sceneAudioManifest'] = brief['sceneAudioManifest']
+    else:
+        result['narrationAssets'] = [{key: value for key, value in brief['narrationAssets'][number - 1].items() if key != 'text'}]
     return result
 
 
@@ -424,7 +413,7 @@ def validate_scene_audio_manifest(manifest, chapter, shots, project_audio_root, 
     if not isinstance(manifest, dict) or manifest.get('storyboardFingerprint') != approved['fingerprint']:
         raise ValueError('逐场声音清单与已批准分镜指纹不一致，请按当前分镜重新生成声音')
     if not isinstance(entries, list) or not entries:
-        raise ValueError('Papermorph picture book 缺少逐 scene 的 soundPackage.scenes 清单')
+        raise ValueError('Papermorph picture book 缺少逐 scene 的 sceneAudioManifest.scenes 清单')
     scene_ids = {str(shot['scene']) for shot in shots}
     approved_scenes = {scene['sceneId']: scene for scene in approved['scenes']
                        if scene.get('chapter') == chapter}
@@ -549,7 +538,6 @@ class Production:
         self._thread = threading.local()
         self.previous = None
         self.previous_jobs = []
-        self.rebuild_pilot = False
         resume = state['job'].get('resumeJobId', '')
         visited = set()
         for _ in range(16):
@@ -652,6 +640,23 @@ class Production:
                 if target_chapter.exists():
                     shutil.rmtree(target_chapter)
                 shutil.copytree(source_chapter, target_chapter)
+            # Tier-native scripts are authored in the isolated chapter worker
+            # and must be committed to the shared book source tree alongside
+            # that chapter's playable files.
+            tier = self.brief.get('tier')
+            source_root = source / 'work' / 'books' / source_book.name
+            target_root = self.work / 'books' / target_book.name
+            if tier == 'lesson':
+                owned_sources = [source_root / 'chapters' / f'ch{chapter:02d}.md']
+            elif tier in ('documentary', 'shorts'):
+                owned_sources = [source_root / f'ch{chapter:02d}-script.md']
+            else:
+                owned_sources = []
+            for source_file in owned_sources:
+                if source_file.is_file():
+                    target_file = target_root / source_file.relative_to(source_root)
+                    target_file.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(source_file, target_file)
             source_plan = source / 'work' / 'shot-plans' / f'ch{chapter:02d}.json'
             if source_plan.is_file():
                 target_plan = self.work / 'shot-plans' / source_plan.name
@@ -777,47 +782,13 @@ class Production:
                         continue
                     resume_key_matches = (candidate_step.get('resumeKey') == resume_token
                                           and candidate_step.get('baseOutput') == base_output)
-                    legacy_immediate = (source_folder == resume_folder and not candidate_step.get('resumeKey'))
-                    if resume_key_matches or legacy_immediate:
+                    if resume_key_matches:
                         prior_folder, manifest, failed = source_folder, source_manifest, candidate_step
                         break
                 failed_work = prior_folder / 'steps' / key / 'work'
-                can_resume = bool(failed and safe_tree(failed_work))
-                if can_resume and failed.get('resumeKey'):
-                    can_resume = failed['resumeKey'] == resume_token
-                elif can_resume:
-                    # Older receipts predate resumeKey. Require the job snapshot and
-                    # every relevant user-owned input recorded in it to be unchanged.
-                    try:
-                        old_state = json.loads((prior_folder / 'snapshot.json').read_text())
-                        old_request = json.loads((failed_work / 'request.json').read_text())
-                        old_visual = old_state.get('contract', {}).get('artifacts', {}).get('visualPackage', {}).get('package')
-                        new_visual = self.state.get('contract', {}).get('artifacts', {}).get('visualPackage', {}).get('package')
-                        can_resume = all(old_state.get(field) == self.state.get(field)
-                                         for field in ('plan', 'intake', 'sources', 'chapterAudioStatus'))
-                        can_resume = can_resume and old_visual == new_visual
-                        can_resume = can_resume and all(old_request.get(field) == self.brief.get(field)
-                                                        for field in ('title', 'tier', 'language', 'visualPackage', 'feedback'))
-                        old_job = old_state.get('job', {})
-                        current_job = self.state.get('job', {})
-                        can_resume = can_resume and old_job.get('feedback', '') == self.brief.get('feedback', '')
-                        can_resume = can_resume and old_job.get('feedbackImages', []) == current_job.get('feedbackImages', [])
-                        for asset in old_request.get('narrationAssets', []):
-                            for field in ('audio', 'timing'):
-                                old_file, new_file = failed_work / asset[field], self.work / asset[field]
-                                if not old_file.is_file() or not new_file.is_file() or new_file.is_symlink() or hashlib.sha256(old_file.read_bytes()).digest() != hashlib.sha256(new_file.read_bytes()).digest():
-                                    can_resume = False
-                        for character in self.brief.get('visualPackage', {}).get('characters', []):
-                            reference = character.get('imageReference')
-                            if reference:
-                                old_file, new_file = failed_work / reference, self.work / reference
-                                if not old_file.is_file() or not new_file.is_file() or hashlib.sha256(old_file.read_bytes()).digest() != hashlib.sha256(new_file.read_bytes()).digest():
-                                    can_resume = False
-                        old_feedback = failed_work / 'revision-feedback/images'
-                        new_feedback = self.work / 'revision-feedback/images'
-                        can_resume = can_resume and files(old_feedback) == files(new_feedback) if old_feedback.exists() or new_feedback.exists() else can_resume
-                    except (OSError, ValueError, TypeError):
-                        can_resume = False
+                can_resume = bool(failed and failed.get('resumeKey') == resume_token
+                                  and failed.get('baseOutput') == base_output
+                                  and safe_tree(failed_work))
                 if can_resume and failed.get('baseOutput') is not None:
                     can_resume = failed['baseOutput'] == base_output
                 if can_resume:
@@ -966,8 +937,7 @@ class Production:
         request['approvedCreativeScript'] = '\n\n'.join(
             f"## {chapter.get('title', '')}\n{chapter.get('narration', '')}"
             for chapter in request['plan']['chapters'])
-        request['rebuildPilot'] = self.rebuild_pilot
-        first_unapproved = 2 if self.brief['task'] == 'continue' and not self.rebuild_pilot else 1
+        first_unapproved = 2 if self.brief['task'] == 'continue' else 1
         request['protectedStoryboardChapters'] = list(range(1, first_unapproved))
         request['sourceMaterials'] = [
             {key: source[key] for key in ('file', 'name', 'mimeType') if source.get(key)}
@@ -976,7 +946,7 @@ class Production:
         request.pop('narrationAssets', None)
         request.pop('sources', None)
         if self.brief['tier'] == 'picture':
-            instructions = 'Act as the Papermorph picture-book coordinator. Prepare the canonical book package before any scene worker runs. Read the Papermorph picture-book workflow and relevant source materials. Create/update books/<slug>/story.md, books/<slug>/style.json, books/<slug>/art/cast-recipe.json, books/<slug>/art/sets.js and books/<slug>/shared-kit.md, plus the native book scaffold. The exact approvedStoryboard.content in request.json is the sole canonical storyboard; do not author, edit, summarize or replace storyboard.md. Preserve approvedCreativeScript and approved cast/chapter scope; story.md must preserve the original user telling from source materials when one exists. If the source is not a story, clearly identify the approved script as authored adaptation. The host will materialize the approved storyboard.md byte-for-byte after this step. The selected character references and IDs in request.json are authoritative; the cast recipe must cut those references into named articulated parts for cast_assets.py. sets.js contains deterministic drawing functions only. Name exact rig IDs, set names, layer order, props and audio filenames in shared-kit.md. Keep accepted chapters byte-identical unless request.rebuildPilot is true. Do not run bake_sets.py or cast_assets.py, produce chapter scripts/audio, launch browsers, or modify unrelated tools. Replace cover template metadata with the actual title. Finish with declarations only.'
+            instructions = 'Act as the Papermorph picture-book coordinator. Prepare the canonical book package before any scene worker runs. Read the Papermorph picture-book workflow and relevant source materials. Create/update books/<slug>/story.md, books/<slug>/style.json, books/<slug>/art/cast-recipe.json, books/<slug>/art/sets.js and books/<slug>/shared-kit.md, plus the native book scaffold. The exact approvedStoryboard.content in request.json is the sole canonical storyboard; do not author, edit, summarize or replace storyboard.md. Preserve approvedCreativeScript and approved cast/chapter scope; story.md must preserve the original user telling from source materials when one exists. If the source is not a story, clearly identify the approved script as authored adaptation. The host will materialize the approved storyboard.md byte-for-byte after this step. The selected character references and IDs in request.json are authoritative; the cast recipe must cut those references into named articulated parts for cast_assets.py. sets.js contains deterministic drawing functions only. Name exact rig IDs, set names, layer order, props and audio filenames in shared-kit.md. Keep accepted chapters byte-identical. Do not run bake_sets.py or cast_assets.py, produce chapter scripts/audio, launch browsers, or modify unrelated tools. Replace cover template metadata with the actual title. Finish with declarations only.'
         else:
             instructions = 'Prepare ONLY the reusable Papermorph book declarations for every planned chapter. Create the native book scaffold, the source story where available, style.json and tier-appropriate shared assets. Keep the approved plan and source materials as the authority. Do not invent picture-book storyboard tables for this tier. Do not produce chapter scripts, narration or audio, launch browsers, or explore unrelated tools. Replace cover template metadata with the actual title. Finish with small, reviewable declarations only.'
         self.agent(dest, request, instructions)
@@ -1015,7 +985,7 @@ class Production:
         (out / 'bindings.json').write_text(json.dumps(bindings, ensure_ascii=False, indent=2), encoding='utf-8')
 
     def shared_validate(self, dest, original, manifests):
-        if self.brief['task'] == 'continue' and not self.rebuild_pilot:
+        if self.brief['task'] == 'continue':
             updated = files(dest / 'work' / 'site')
             for name, value in original.items():
                 if name in manifests:
@@ -1047,7 +1017,7 @@ class Production:
         if sets.is_file():
             command = ['uv', 'run', '--with', 'playwright==1.58.0', '--with', 'pillow', 'python', str(SKILL / 'scripts/bake_sets.py'), str(sets), str(book)]
             previous = (original_sketches or {}).get(sets.relative_to(dest / 'work'))
-            if previous is not None and previous != sets.read_bytes() and (self.brief['task'] != 'continue' or self.rebuild_pilot):
+            if previous is not None and previous != sets.read_bytes():
                 # The native baker skips existing sets by default. Changed sketches in
                 # a revision must explicitly rebake them rather than show stale art.
                 script = "const fs=require('fs'),vm=require('vm'),c={window:{}};vm.createContext(c);vm.runInContext(fs.readFileSync(process.argv[1],'utf8'),c,{timeout:1000});process.stdout.write(JSON.stringify(Object.keys(c.window.SETS)));"
@@ -1213,8 +1183,7 @@ class Production:
         projected_scene_ids = {str(shot['scene']) for shot in shots}
         if not approved_scene_ids or projected_scene_ids != approved_scene_ids:
             raise ValueError(f'第 {number} 章 shot plan 与已批准分镜 scene 清单不一致')
-        sound_manifest = (self.brief.get('sceneAudioManifest')
-                          or (self.brief.get('soundPackage') if isinstance(self.brief.get('soundPackage'), dict) else None))
+        sound_manifest = self.brief['sceneAudioManifest']
         if sound_manifest is None:
             raise ValueError(
                 '无法启动 scene workers：尚未批准并生成逐 scene sound package。'
@@ -1280,7 +1249,10 @@ class Production:
         worker_inputs = []
         for scene, scene_shots in scene_groups.items():
             worker_id = f'{chapter_id}-scene-{scene}'
-            worker_dir = dest / 'steps' / worker_id
+            # Scene workers are first-class job steps. Keep them beside the
+            # chapter coordinator so receipts, cache restore and all reviewers
+            # resolve the same canonical path: <job>/steps/<worker-id>.
+            worker_dir = self.folder / 'steps' / worker_id
             worker_work = worker_dir / 'work'
             worker_dir.mkdir(parents=True, exist_ok=True)
             worker_request = copy.deepcopy(request)
@@ -1514,6 +1486,7 @@ class Production:
 
     def specialist_review(self, dest, role, filename, brief, scenes=None):
         """Run one independent report-only Papermorph reviewer on shared evidence."""
+        from workflow import atomic_json
         scene_scope = {(int(chapter), str(scene)) for chapter, scene in (scenes or [])}
         evidence = dest / 'work/review-evidence'
         evidence.mkdir(exist_ok=True)
@@ -1760,7 +1733,7 @@ class Production:
         from workflow import atomic_json
         approved = approved_storyboard(self.brief) if self.brief.get('tier') == 'picture' else None
         if approved:
-            manifest = self.brief.get('sceneAudioManifest') or self.brief.get('soundPackage')
+            manifest = self.brief['sceneAudioManifest']
             if not isinstance(manifest, dict) or manifest.get('storyboardFingerprint') != approved['fingerprint']:
                 raise ValueError('逐场声音尚未完成，或声音清单不属于当前批准分镜，不能启动 picture-book production')
         self.data['totalChapters'] = len(self.brief['plan']['chapters']) if self.brief['task'] == 'continue' or (self.brief['task'] == 'revise' and self.state.get('artifact', {}).get('scope') == 'complete') else 1
@@ -1787,20 +1760,9 @@ class Production:
             shared_inputs['approvedStoryboard'] = {
                 'fingerprint': approved['fingerprint'], 'content': approved['content']}
         if self.brief['task'] == 'continue':
-            try:
-                self.step('pilot', 'pilot', {**shared_inputs, 'artifact': self.state['artifact']['verification'], 'tools': tools},
-                          lambda dest: self.flow.check_artifact(self.pid, self.state, dest, chapter='ch01'), chapter=1, strict_tools=True)
-            except ValueError as exc:
-                if '宿主浏览器验收不可用' in str(exc) or '未写入验收证据' in str(exc):
-                    raise
-                self.alive()
-                # Legacy approvals do not prove today's selected-cast/runtime contract.
-                # Build a new candidate; never overwrite the original approved job.
-                self.rebuild_pilot = True
-                self.data['rebuildPilot'] = True
-                self.data['steps'][-1]['status'] = 'needs-rebuild'
-                self.save()
-        first_unapproved = 2 if self.brief['task'] == 'continue' and not self.rebuild_pilot else 1
+            self.step('pilot', 'pilot', {**shared_inputs, 'artifact': self.state['artifact']['verification'], 'tools': tools},
+                      lambda dest: self.flow.check_artifact(self.pid, self.state, dest, chapter='ch01'), chapter=1, strict_tools=True)
+        first_unapproved = 2 if self.brief['task'] == 'continue' else 1
         shared_inputs = {**shared_inputs,
                          'storyWorkflow': 'canonical-storyboard-v2',
                          'approvedStory': self.brief['plan'],
@@ -1809,7 +1771,7 @@ class Production:
                                              for source in self.brief.get('sources', [])],
                          'protectedStoryboardChapters': list(range(1, first_unapproved)),
                          'locations': [c['visual'] for c in self.brief['plan']['chapters']],
-                         'feedback': self.brief['feedback'], 'rebuildPilot': self.rebuild_pilot}
+                         'feedback': self.brief['feedback']}
         original, original_sketches, manifests = self.shared_snapshot()
         self.step('shared-design', 'shared_design', shared_inputs, self.shared_design)
         cast_tools = {name: value for name, value in tools.items() if name.endswith('studio/cast_assets.py')}
@@ -1819,14 +1781,14 @@ class Production:
         validation_tools = {name: value for name, value in tools.items()
                             if name.endswith(('studio/production.py', 'studio/runtime_check.py', 'studio/native_review.py', 'studio/cast_assets.py', 'studio/workflow.py'))
                             or name.startswith('engine/') or '/scripts/' in name}
-        self.step('shared-validate', 'shared_validate', {'visual': self.brief['visualPackage'], 'task': self.brief['task'], 'rebuildPilot': self.rebuild_pilot, 'tools': validation_tools}, lambda dest: self.shared_validate(dest, original, manifests), strict_tools=True)
-        first = 2 if self.brief['task'] == 'continue' and not self.rebuild_pilot else 1
+        self.step('shared-validate', 'shared_validate', {'visual': self.brief['visualPackage'], 'task': self.brief['task'], 'tools': validation_tools}, lambda dest: self.shared_validate(dest, original, manifests), strict_tools=True)
+        first = 2 if self.brief['task'] == 'continue' else 1
         chapter_numbers = range(first, self.data['totalChapters'] + 1)
         def run_chapter(number):
             inputs = {**shared_inputs, 'chapter': self.brief['plan']['chapters'][number - 1], 'number': number,
                       'feedback': self.brief['feedback'], 'feedbackImages': files(self.work / 'revision-feedback')}
             if self.brief['tier'] == 'picture':
-                inputs['sceneAudioManifest'] = self.brief.get('sceneAudioManifest') or self.brief.get('soundPackage') or {}
+                inputs['sceneAudioManifest'] = self.brief['sceneAudioManifest']
             else:
                 asset = self.brief['narrationAssets'][number - 1]
                 inputs['audio'] = hashlib.sha256((self.work / asset['audio']).read_bytes()).hexdigest()
@@ -1856,7 +1818,7 @@ class Production:
         self.append_step(final)
         self.save()
         try:
-            (self.folder / 'result.txt').write_text(('旧样片不符合当前验收，已保留原版并重建新候选版本。\n' if self.rebuild_pilot else '') + '已逐章制作并通过宿主验收；完成章节: ' + ', '.join(map(str, self.data['completedChapters'])))
+            (self.folder / 'result.txt').write_text('已逐章制作并通过宿主验收；完成章节: ' + ', '.join(map(str, self.data['completedChapters'])))
             result = self.flow.check_artifact(self.pid, self.state, self.folder)
             final.update(status='succeeded', finishedAt=time.time())
             self.save()
