@@ -803,19 +803,24 @@ class Workflow:
                     feedback=character.get('designFeedback', ''),
                 )
             character['conceptCandidates'] = list(dict.fromkeys([*(character.get('conceptCandidates') or []), *image_ids]))[-12:]
-            current = self.read(pid)
-            if current['job'].get('id') != job['id'] or current['job'].get('status') != 'running':
-                return
-            current_package = current['contract']['artifacts']['visualPackage']['package']
-            current_character = next(item for item in current_package['characters'] if item['name'] == character['name'])
-            current_character['conceptCandidates'] = character['conceptCandidates']
-            completed = index + 1
-            current['visualGeneration'].update(status='running', completed=completed,
-                                               currentCharacter=package['characters'][min(completed, total - 1)]['name'] if completed < total else '',
-                                               updatedAt=time.time())
-            current['job']['progress'] = {'completed': completed, 'total': total, 'character': character['name']}
-            current['contract']['artifacts']['visualPackage'].update(status='ready', package=current_package, updatedAt=time.time())
-            self.write(pid, current)
+            # Merge against the latest state while holding the same lock used
+            # by character-level edits. This prevents a completed concept
+            # write from clobbering a selection, upload, or confirmation made
+            # while the remaining characters are still generating.
+            with self.lock:
+                current = self.read(pid)
+                if current['job'].get('id') != job['id'] or current['job'].get('status') != 'running':
+                    return
+                current_package = current['contract']['artifacts']['visualPackage']['package']
+                current_character = next(item for item in current_package['characters'] if item['name'] == character['name'])
+                current_character['conceptCandidates'] = character['conceptCandidates']
+                completed = index + 1
+                current['visualGeneration'].update(status='running', completed=completed,
+                                                   currentCharacter=package['characters'][min(completed, total - 1)]['name'] if completed < total else '',
+                                                   updatedAt=time.time())
+                current['job']['progress'] = {'completed': completed, 'total': total, 'character': character['name']}
+                current['contract']['artifacts']['visualPackage'].update(status='ready', package=current_package, updatedAt=time.time())
+                self.write(pid, current)
 
         with self.lock:
             current = self.read(pid)
@@ -1028,12 +1033,23 @@ class Workflow:
         with self.lock:
             state = self.read(pid)
             running = state.get('job', {}).get('status') == 'running'
+            # Character concepts are generated one character at a time.  While
+            # that background job is running, allow edits to the already
+            # materialized cast package so the user can review and correct
+            # completed cards.  Other workflow mutations remain serialized.
+            cast_edit_actions = {
+                'visual-edit', 'character-design-feedback',
+                'select-character-design', 'confirm-character-design',
+            }
             if action == 'cancel':
                 if running:
                     state['job'].update(status='cancelled', error='任务已停止，可重新运行。')
                     self.write(pid, state)
                 return state
-            if running:
+            if running and not (
+                state.get('job', {}).get('kind') == 'cast-designs'
+                and action in cast_edit_actions
+            ):
                 raise ValueError('任务执行中，请先停止任务')
             if action == 'intake':
                 intake = data.get('intake')
