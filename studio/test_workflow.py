@@ -12,7 +12,7 @@ from unittest.mock import patch
 from projects import ProjectStore
 from workflow import (CAST_SCHEMA, Workflow, atomic_json, local_visual_package, materialize_character_references,
                       classify_agent_failure, output_book, preserve_character_choices, validate_cast,
-                      validate_plan, validate_selected_character_concepts)
+                      expected_scene_sets, validate_plan, validate_selected_character_concepts)
 from workflow_contract import validate_visual_package
 from character_concepts import save_character_image
 
@@ -52,10 +52,36 @@ class WorkflowTest(unittest.TestCase):
 
     def test_plan_accepts_one_hundred_chapters(self):
         plan = {'summary': 'A long book', 'chapters': [
-            {'title': f'Chapter {i + 1}', 'narration': 'A line.', 'visual': 'A scene.'}
+            {'title': f'Chapter {i + 1}', 'narration': 'A line.', 'visual': 'A scene.',
+             'scenes': [{'sceneId': f'scene-{i + 1}', 'title': f'Scene {i + 1}',
+                         'location': 'Shared location', 'description': 'A narrative beat.'}]}
             for i in range(100)
         ]}
         self.assertEqual(len(validate_plan(plan)['chapters']), 100)
+
+    def test_plan_rejects_missing_or_empty_scene_inventory(self):
+        base = {'summary': 'A story', 'chapters': [
+            {'title': 'One', 'narration': 'Text', 'visual': 'A scene.',
+             'scenes': [{'sceneId': 'one', 'title': 'One', 'location': 'Forest', 'description': 'Red enters.'}]}
+        ]}
+        missing = json.loads(json.dumps(base))
+        del missing['chapters'][0]['scenes']
+        empty = json.loads(json.dumps(base))
+        empty['chapters'][0]['scenes'] = []
+        for invalid in (missing, empty):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, '必须列出 1–200 个叙事场景'):
+                validate_plan(invalid)
+
+    def test_expected_scene_sets_covers_all_chapters_and_deduplicates_locations(self):
+        plan = {'chapters': [
+            {'scenes': [
+                {'location': 'Forest'}, {'location': 'Grandma’s house'},
+            ]},
+            {'scenes': [
+                {'location': 'forest'}, {'location': 'House interior'},
+            ]},
+        ]}
+        self.assertEqual(expected_scene_sets(plan), ['Forest', 'Grandma’s house', 'House interior'])
 
     def test_storyboard_job_accepts_animatic_return_stage(self):
         state = self.approved_plan()
@@ -109,7 +135,7 @@ class WorkflowTest(unittest.TestCase):
         return self.flow.read(self.pid)
 
     def storyboard_result(self):
-        return {'scenes': [{'chapter': index, 'sceneId': f'scene-{index}', 'title': f'Chapter {index}',
+        return {'scenes': [{'chapter': index, 'sceneId': f'chapter-{index}-scene-1', 'title': f'Chapter {index}',
             'lines': [{'lineId': 'line-1', 'speakerId': None, 'text': 'The water moves.'}],
             'shots': [{'shotId': 'shot-1', 'visual': 'Water moves over a rock.',
                        'speakerText': 'The water moves.', 'cast': [], 'set': 'River', 'props': [],
@@ -164,7 +190,9 @@ class WorkflowTest(unittest.TestCase):
     def approved_plan(self, chapters=1):
         self.intake()
         plan = {'summary': 'A complete story package', 'chapters': [
-            {'title': f'Chapter {index + 1}', 'narration': 'The water moves.', 'visual': 'Layered paper scene with a clear foreground and background.'}
+            {'title': f'Chapter {index + 1}', 'narration': 'The water moves.', 'visual': 'Layered paper scene with a clear foreground and background.',
+             'scenes': [{'sceneId': f'chapter-{index + 1}-scene-1', 'title': 'The water moves',
+                         'location': 'River', 'description': 'Water moves through the landscape.'}]}
             for index in range(chapters)
         ]}
         self.flow.update(self.pid, 'plan', {'plan': plan})
@@ -657,7 +685,7 @@ class WorkflowTest(unittest.TestCase):
         plan = {'summary': 'A story with a named cast', 'characters': [
             {'name': 'Mara', 'role': 'protagonist', 'visualCues': 'Red hood and round glasses'},
             {'name': 'Wolf', 'role': 'antagonist', 'visualCues': 'Grey fur and a green vest'},
-        ], 'chapters': [{'title': 'The meeting', 'narration': 'Mara meets the Wolf.', 'visual': 'They meet in the forest.'}]}
+        ], 'chapters': [{'title': 'The meeting', 'narration': 'Mara meets the Wolf.', 'visual': 'They meet in the forest.', 'scenes': [{'sceneId': 'meeting-1', 'title': 'Forest meeting', 'location': 'Forest', 'description': 'Mara meets the Wolf.'}]}]}
         self.flow.update(self.pid, 'plan', {'plan': plan})
         self.flow.update(self.pid, 'approve-plan', {})
         package = local_visual_package(self.flow.read(self.pid))
@@ -744,7 +772,7 @@ class WorkflowTest(unittest.TestCase):
         }})
         self.flow.update(self.pid, 'plan', {'plan': {
             'summary': 'A reader-paced story',
-            'chapters': [{'title': 'Step one', 'narration': 'A short card transcript.', 'visual': 'A complete scene.'}],
+            'chapters': [{'title': 'Step one', 'narration': 'A short card transcript.', 'visual': 'A complete scene.', 'scenes': [{'sceneId': 'step-one', 'title': 'Step one', 'location': 'Page', 'description': 'A complete scene.'}]}],
         }})
         self.flow.update(self.pid, 'approve-plan', {})
         package = local_visual_package(self.flow.read(self.pid))
@@ -780,7 +808,7 @@ class WorkflowTest(unittest.TestCase):
         }})
         original_plan = {
             'summary': 'A short retelling',
-            'chapters': [{'title': 'The forest', 'narration': 'Little Red Riding Hood meets the Wolf in the forest.', 'visual': 'Little Red Riding Hood and the Wolf meet among the trees.'}],
+            'chapters': [{'title': 'The forest', 'narration': 'Little Red Riding Hood meets the Wolf in the forest.', 'visual': 'Little Red Riding Hood and the Wolf meet among the trees.', 'scenes': [{'sceneId': 'forest-1', 'title': 'The forest', 'location': 'Forest', 'description': 'Red meets the Wolf.'}]}],
         }
         state = self.flow.read(self.pid)
         state.update(plan=original_plan, planApproved=True)
@@ -817,7 +845,7 @@ class WorkflowTest(unittest.TestCase):
         }})
         plan = {'summary': 'A short story', 'characters': [
             {'name': 'Mira', 'role': 'protagonist', 'visualCues': 'Blue coat'},
-        ], 'chapters': [{'title': 'The walk', 'narration': 'Mira walks home.', 'visual': 'Mira walks down a path.'}]}
+        ], 'chapters': [{'title': 'The walk', 'narration': 'Mira walks home.', 'visual': 'Mira walks down a path.', 'scenes': [{'sceneId': 'walk-1', 'title': 'The path', 'location': 'Path', 'description': 'Mira walks home.'}]}]}
         self.flow.update(self.pid, 'plan', {'plan': plan})
         changed = {**plan, 'characters': plan['characters'] + [
             {'name': 'Fox', 'role': 'friend', 'visualCues': 'Orange fur'},
@@ -866,7 +894,7 @@ class WorkflowTest(unittest.TestCase):
         }})
         plan = {'summary': 'A short retelling', 'characters': [
             {'name': 'Red', 'role': 'protagonist', 'visualCues': 'Red hood and basket'},
-        ], 'chapters': [{'title': 'The forest', 'narration': 'Red enters the forest.', 'visual': 'Red walks among trees.'}]}
+        ], 'chapters': [{'title': 'The forest', 'narration': 'Red enters the forest.', 'visual': 'Red walks among trees.', 'scenes': [{'sceneId': 'forest-1', 'title': 'The forest', 'location': 'Forest', 'description': 'Red enters the forest.'}]}]}
         self.flow.update(self.pid, 'plan', {'plan': plan})
         self.flow.update(self.pid, 'approve-plan', {})
         state = self.flow.read(self.pid)
@@ -956,7 +984,7 @@ class WorkflowTest(unittest.TestCase):
         self.flow.update(self.pid, 'plan', {'plan': {
             'summary': 'A story with a named character',
             'characters': [{'name': 'Red', 'role': 'protagonist', 'visualCues': 'Red hood and basket'}],
-            'chapters': [{'title': 'The path', 'narration': 'Red walks.', 'visual': 'Red walks through a forest.'}],
+            'chapters': [{'title': 'The path', 'narration': 'Red walks.', 'visual': 'Red walks through a forest.', 'scenes': [{'sceneId': 'path-1', 'title': 'The path', 'location': 'Forest', 'description': 'Red walks.'}]}],
         }})
         self.flow.update(self.pid, 'approve-plan', {})
         package = local_visual_package(self.flow.read(self.pid))
@@ -986,7 +1014,7 @@ class WorkflowTest(unittest.TestCase):
                 {'name': 'Red', 'role': 'protagonist', 'visualCues': 'Red hood'},
                 {'name': 'Wolf', 'role': 'antagonist', 'visualCues': 'Grey fur'},
             ],
-            'chapters': [{'title': 'The path', 'narration': 'Red meets a wolf.', 'visual': 'They meet in the forest.'}],
+            'chapters': [{'title': 'The path', 'narration': 'Red meets a wolf.', 'visual': 'They meet in the forest.', 'scenes': [{'sceneId': 'path-1', 'title': 'The path', 'location': 'Forest', 'description': 'Red meets a wolf.'}]}],
         }})
         self.flow.update(self.pid, 'approve-plan', {})
         package = local_visual_package(self.flow.read(self.pid))
@@ -1010,7 +1038,7 @@ class WorkflowTest(unittest.TestCase):
         self.flow.update(self.pid, 'plan', {'plan': {
             'summary': 'Red walks through the forest',
             'characters': [{'name': 'Red', 'role': 'protagonist', 'visualCues': 'Red hood'}],
-            'chapters': [{'title': 'The path', 'narration': 'Red walks.', 'visual': 'Red walks through the forest.'}],
+            'chapters': [{'title': 'The path', 'narration': 'Red walks.', 'visual': 'Red walks through the forest.', 'scenes': [{'sceneId': 'path-1', 'title': 'The path', 'location': 'Forest', 'description': 'Red walks.'}]}],
         }})
         self.flow.update(self.pid, 'approve-plan', {})
         self.flow.update(self.pid, 'visual', {'visualPackage': local_visual_package(self.flow.read(self.pid))})
@@ -1034,7 +1062,7 @@ class WorkflowTest(unittest.TestCase):
         self.flow.update(self.pid, 'plan', {'plan': {
             'summary': 'A story with a named character',
             'characters': [{'name': 'Mara', 'role': 'hero', 'visualCues': 'Red hood'}],
-            'chapters': [{'title': 'Meeting', 'narration': 'Mara enters the forest.', 'visual': 'Mara walks through a paper forest.'}],
+            'chapters': [{'title': 'Meeting', 'narration': 'Mara enters the forest.', 'visual': 'Mara walks through a paper forest.', 'scenes': [{'sceneId': 'meeting-1', 'title': 'Meeting', 'location': 'Forest', 'description': 'Mara enters the forest.'}]}],
         }})
         self.flow.update(self.pid, 'approve-plan', {})
         state = self.flow.read(self.pid)
