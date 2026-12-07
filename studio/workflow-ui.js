@@ -1123,7 +1123,7 @@ function renderAnimaticStage(running) {
   $('animatic-preview').disabled=running||busy||sound.status!=='aligned'; $('animatic-approve').disabled=running||busy||sound.status!=='aligned';
 }
 function renderDeliveryStage(running) {
-  const review=artifactStatus('directorReview'), delivery=artifactStatus('delivery'), state=$('delivery-state'), content=$('delivery-content'); content.replaceChildren();
+  const review={status:workflow.artifactApproved?'approved':'missing'}, delivery=artifactStatus('delivery'), state=$('delivery-state'), content=$('delivery-content'); content.replaceChildren();
   if(running && workflow.job?.kind==='delivery'){state.textContent=t('delivery.running');state.className='stage-state loading';}
   else if(running){state.textContent=t('delivery.otherJob');state.className='stage-state';}
   else if(delivery.status==='ready'){state.textContent=t('delivery.ready');state.className='stage-state ready';}
@@ -1168,7 +1168,7 @@ function renderWorkflow() {
   };
   const activity=jobActivity||{};
   const elapsed=activity.elapsedSeconds??(job.started?Math.max(0,Math.floor(Date.now()/1000-job.started)):0);
-  const taskPhase={plan:'plan',cast:'cast',visual:'visual',produce:'production',revise:'production',continue:'production',verify:'verify'}[job.kind]||'working';
+  const taskPhase={plan:'plan',cast:'cast',visual:'visual',produce:'production',revise:'production',continue:'production'}[job.kind]||'working';
   const idle=activity.idleSeconds;
   const stale=running&&(idle==null||idle>=60);
   activityElement.dataset.state=job.status||'idle';
@@ -1235,30 +1235,12 @@ function renderWorkflow() {
   $('retry-plan').disabled=running||busy||!Object.keys(workflow.intake).length;
   $('edit-direction').disabled=running||busy;
   $('production-status').textContent=t(running?(job.kind==='plan'?'job.planWorking':'job.produceWorking'):job.status==='succeeded'?(job.kind==='plan'?'job.planDone':'job.produceDone'):(jobLabels[job.status]||'job.awaitStart'));
-  $('production-heading').textContent=t(job.kind==='plan'?'job.planHeading':job.kind==='continue'?'job.continue':job.kind==='revise'?'job.revise':job.kind==='verify'?'job.verify':'production.title');
-  const stepList=document.querySelector('.production-steps');
-  const pipeline=jobActivity?.pipeline;
-  stepList.hidden=!pipeline;
-  stepList.replaceChildren();
-  if(pipeline) for(const step of pipeline.steps||[]) {
-    const item=document.createElement('li');
-    const label=t(`production.phase.${step.phase||step.label}`);
-    const resumed=step.resumeMode==='session'?'production.sessionResume':step.resumeMode==='files'?'production.fileResume':'';
-    const heading=document.createElement('span');
-    heading.textContent=(step.chapter?t('production.chapter',{number:step.chapter})+' · ':'')+label+' · '+t(`production.state.${step.status}`)+(step.reusedFrom?' · '+t('production.reused'):resumed?' · '+t(resumed):'');
-    const tokens=document.createElement('small');
-    tokens.className='production-step-usage';
-    tokens.textContent=usageLabel(step.tokenUsage);
-    item.append(heading,tokens);
-    item.dataset.state=step.status==='succeeded'?'done':step.status==='running'?'active':'failed';
-    if(step.status==='running') item.setAttribute('aria-current','step');
-    stepList.append(item);
-  }
+  $('production-heading').textContent=t(job.kind==='plan'?'job.planHeading':job.kind==='continue'?'job.continue':job.kind==='revise'?'job.revise':'production.title');
   const usageBox=$('production-usage'), usageSummary=jobActivity?.tokenUsage;
   usageBox.hidden=!job.id||!usageSummary;
   if(!usageBox.hidden) usageBox.textContent=`${t('production.usageTitle')} · ${usageLabel(usageSummary)}`;
   const workflowBreakdown=$('usage-breakdown'), workflowUsageList=$('workflow-usage-steps');
-  const workflowStages=['plan','cast','cast-designs','visual','storyboard','produce','revise','continue','audio','verify'];
+  const workflowStages=['plan','cast','cast-designs','visual','storyboard','produce','revise','continue','audio'];
   workflowUsageList.replaceChildren();
   workflowBreakdown.hidden=!job.id;
   for(const stage of workflowStages) {
@@ -1269,16 +1251,6 @@ function renderWorkflow() {
     item.append(name,value);
     item.dataset.usageStatus=summary.status;
     workflowUsageList.append(item);
-    if(['produce','revise','continue'].includes(stage)&&summary.steps?.length) for(const step of summary.steps) {
-      const detail=document.createElement('li'), detailName=document.createElement('span'), detailValue=document.createElement('span');
-      const stepLabel=t(`production.phase.${step.phase||'working'}`);
-      detailName.textContent=(step.chapter?t('production.chapter',{number:step.chapter})+' · ':'')+stepLabel;
-      detailValue.textContent=usageLabel(step.tokenUsage);
-      detail.append(detailName,detailValue);
-      detail.dataset.usageStatus=step.tokenUsage?.status||'not_called';
-      detail.className='usage-breakdown-step';
-      workflowUsageList.append(detail);
-    }
   }
   const activityBox=$('production-activity');
   const tracksProduction=['produce','revise','continue'].includes(job.kind);
@@ -1291,14 +1263,11 @@ function renderWorkflow() {
     const phase=activity.phase||'working';
     const elapsed=age(activity.elapsedSeconds);
     const detail=completed?t('production.completedIn',{time:elapsed}):failed?t('production.failedAfter',{time:elapsed}):idle==null?t('production.waitingLog'):idle>=300?t('production.stalled',{time:age(idle)}):idle>=60?t('production.noActivity',{time:age(idle)}):t('production.lastActivity',{time:age(idle)});
-    const count=pipeline?t('production.chapterCount',{done:pipeline.completedChapters?.length||0,total:pipeline.totalChapters||0})+' · ':'';
-    activityBox.textContent=count+(completed||failed?detail:`${t(`production.phase.${phase}`)} · ${t('production.elapsed',{time:elapsed})}. ${detail}`);
+    activityBox.textContent=completed||failed?detail:`${t(`production.phase.${phase}`)} · ${t('production.elapsed',{time:elapsed})}. ${detail}`;
     activityBox.dataset.stale=String(stale);
   } else activityBox.removeAttribute('data-stale');
   $('job-error').hidden=!job.error;$('job-error').textContent=job.error||'';
   $('cancel-job').hidden=!running;$('cancel-job').disabled=busy;
-  $('retry-job').hidden=!['failed','interrupted','cancelled'].includes(job.status);$('retry-job').disabled=busy;
-  $('verify-existing').hidden=!['failed','interrupted','cancelled'].includes(job.status)||job.kind==='plan'||!!pipeline;$('verify-existing').disabled=busy||workflow.artifactStale;
   $('go-review').hidden=!workflow.artifact;$('go-review').disabled=busy;
   $('review-empty').hidden=!!workflow.artifact;$('review-content').hidden=!workflow.artifact;
   if(workflow.artifact) {
@@ -1308,9 +1277,7 @@ function renderWorkflow() {
     $('artifact-checks').textContent=workflow.artifact.checks;
   } else $('generated-player').removeAttribute('src');
   $('revise').disabled=running||busy||!workflow.planApproved||workflowDirty;
-  const verified=workflow.artifact?.verification?.version===1&&workflow.artifact.verification.passed;
-  $('verify-artifact').hidden=!workflow.artifact;$('verify-artifact').disabled=running||busy||workflowDirty||planDirty||workflow.artifactStale;
-  $('approve-artifact').disabled=running||busy||job.status!=='succeeded'||!workflow.planApproved||workflowDirty||planDirty||workflow.artifactStale||!verified||workflow.artifact?.directorReport?.passed===false;
+  $('approve-artifact').disabled=running||busy||job.status!=='succeeded'||!workflow.planApproved||workflowDirty||planDirty||workflow.artifactStale||!workflow.artifact;
   $('approve-artifact').textContent=t(workflow.artifactApproved?'job.artifactApproved':'action.approve');
   $('generated-export').disabled=!workflow.artifactApproved||running||busy||workflowDirty||planDirty;
   const delivery = workflow.contract?.artifacts?.delivery;
@@ -1360,20 +1327,14 @@ async function startJob(kind,feedback='',returnStage=null,attachedImages=[]) {
   if(kind==='revise'){revisionImages.forEach(image=>URL.revokeObjectURL(image.url));revisionImages=[];$('review-feedback').value='';}
   flowStage=returnStage|| (kind==='visual'?'visual':kind==='cast'||kind==='cast-designs'?'cast':kind==='plan'?'plan':'production');renderWorkflow();schedulePoll();
 }
-async function prepareStoryCharacterDesigns({automatic=false}={}) {
+async function prepareStoryCharacterDesigns() {
   if(!project||!workflow||workflow.intake?.tier!=='picture'||!workflow.planApproved||!workflow.plan?.characters?.length||castDesignPackageReady())return false;
   const job=workflow.job||{};
   if(job.status==='running'||(job.kind==='cast-designs'&&['failed','interrupted','cancelled'].includes(job.status)))return false;
-  if(automatic&&!['concepts_pending','character_concepts'].includes(workflow.visualGeneration?.mode)&&workflow.visualGeneration?.status!=='queued')return false;
   await startJob('cast-designs','', 'cast');
   return true;
 }
-function maybePrepareStoryCharacterDesigns() {
-  if(!project||!workflow||window.__castDesignAutoStartProject===project.id)return;
-  const projectId=project.id;
-  window.__castDesignAutoStartProject=projectId;
-  prepareStoryCharacterDesigns({automatic:true}).catch(error=>notify(error.message,true));
-}
+let pollFailures=0;
 function schedulePoll() {
   clearTimeout(pollTimer);
   if(!workflow?.job?.id)return;
@@ -1382,6 +1343,7 @@ function schedulePoll() {
     try {
       const [next,log]=await Promise.all([api('/api/workflow/'+id),api('/api/job-log/'+id)]);
       if(project?.id!==id)return;
+      pollFailures=0;
       workflow=next;jobActivity=log.activity||null;$('job-log').textContent=log.log||t('job.preparing');
       if(workflow.job.status==='succeeded') {
         flowStage=workflow.job.returnStage|| (workflow.job.kind==='plan'?'plan':workflow.job.kind==='cast'||workflow.job.kind==='cast-designs'?'cast':workflow.job.kind==='visual'?'visual':'review');
@@ -1391,8 +1353,9 @@ function schedulePoll() {
       renderWorkflow();if(workflow.job.status==='running')schedulePoll();
     } catch(error) {
       if(project?.id!==id)return;
-      $('context-status').textContent=t('job.reconnecting');
-      pollTimer=setTimeout(poll,5000);
+      pollFailures++;
+      $('context-status').textContent=pollFailures<3?t('job.reconnecting'):error.message;
+      if(pollFailures<3)pollTimer=setTimeout(poll,5000);
     }
   };
   if(workflow.job.status==='running')pollTimer=setTimeout(poll,2200);
@@ -1413,7 +1376,7 @@ function bindWorkflow() {
   $('add-chapter').onclick=()=>{const i=planDraft.chapters.length+1;planDraft.chapters.push({title:t('plan.newChapter'),narration:'',visual:'',scenes:[{sceneId:`chapter-${i}-scene-1`,title:'',location:'',description:''}]});renderedPlan=null;$('cast-content').dataset.version='';updatePlanDraft();};
   $('plan-feedback').oninput=()=>{$('retry-plan').textContent=t($('plan-feedback').value.trim()?'plan.revise':'action.regenerate');};
   $('retry-plan').onclick=()=>flowWork(async()=>{if(workflowDirty)await saveIntake();await savePlan();await startJob('plan',$('plan-feedback').value.trim());});
-  $('approve-plan').onclick=()=>flowWork(async()=>{await savePlan();await flowAction('approve-plan');showStage('cast');if(workflow.intake?.tier==='picture')await prepareStoryCharacterDesigns();});
+  $('approve-plan').onclick=()=>flowWork(async()=>{await savePlan();await flowAction('approve-plan');showStage('cast');});
   $('cast-back').onclick=()=>showStage('plan');
   $('cast-confirm').onclick=()=>flowWork(async()=>{await savePlan();if(!workflow.planApproved)await flowAction('approve-plan');if(workflow.intake?.tier==='picture'&&!castDesignPackageReady()){await prepareStoryCharacterDesigns();return;}const designs=artifactStatus('visualPackage').package?.characters||[];if(workflow.intake?.tier==='picture'&&designs.some(item=>item.designStatus!=='approved'||!item.selectedConcept)){notify(t('cast.confirmAllBeforeVisual'),true);return;}await flowAction('approve-cast');showStage('visual');if(!artifactStatus('visualPackage').package||artifactStatus('visualPackage').status==='missing')await startJob('visual');});
   $('cast-content').addEventListener('click',event=>{if(event.target.closest('[data-retry-cast-designs]'))flowWork(async()=>{await startJob('cast-designs','','cast');});});
@@ -1429,8 +1392,6 @@ function bindWorkflow() {
   });
   $('continue-book').onclick=()=>flowWork(async()=>{await startJob('continue');});
   $('cancel-job').onclick=()=>flowWork(async()=>{await flowAction('cancel');clearTimeout(pollTimer);});
-  $('retry-job').onclick=()=>flowWork(async()=>{const kind=workflow.job.kind==='verify'?workflow.job.sourceKind:workflow.job.kind;await startJob(kind,workflow.job.feedback||'');});
-  $('verify-existing').onclick=()=>flowWork(async()=>{await startJob('verify');});
   $('go-review').onclick=()=>showStage('review');
   $('visual-edit').onclick=()=>{visualEditMode=!visualEditMode;visualDraft=visualEditMode?structuredClone(artifactStatus('visualPackage').package||{}):null;renderWorkflow();};
   $('visual-save').onclick=()=>{
@@ -1486,7 +1447,6 @@ function bindWorkflow() {
   $('review-feedback').addEventListener('dragover',event=>{if(Array.from(event.dataTransfer?.items||[]).some(item=>item.type.startsWith('image/'))){event.preventDefault();$('review-feedback').closest('.revision-composer').classList.add('drag-target');}});
   $('review-feedback').addEventListener('dragleave',()=>$('review-feedback').closest('.revision-composer').classList.remove('drag-target'));
   $('review-feedback').addEventListener('drop',event=>{const images=Array.from(event.dataTransfer?.files||[]).filter(file=>file.type.startsWith('image/'));if(!images.length)return;event.preventDefault();event.stopPropagation();$('review-feedback').closest('.revision-composer').classList.remove('drag-target');addRevisionImages(images);});
-  $('verify-artifact').onclick=()=>flowWork(async()=>{await startJob('verify');});
   $('approve-artifact').onclick=()=>flowWork(async()=>{await flowAction('approve-artifact');notify(t('review.approvedNotice'));});
   $('generated-export').onclick=()=>flowWork(async()=>{
     const formats=Array.from(document.querySelectorAll('input[name="delivery-format"]:checked')).map(input=>input.value);

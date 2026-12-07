@@ -1,15 +1,9 @@
-"""Versioned Studio workflow contract.
-
-The Studio UI is an adapter around Papermorph's production pipeline.  Keep the
-intermediate artefacts explicit so a job cannot silently jump from intake to a
-finished book without recording what was understood, approved, and reviewed.
-"""
+"""Persisted state for the Studio's user-facing workflow."""
 
 from copy import deepcopy
 import re
 
 
-CONTRACT_VERSION = 2
 PUPPET_TYPES = ("figurePuppet", "kidPuppet", "beast", "bitmap", "lifted")
 STAGES = (
     "understanding",
@@ -29,7 +23,6 @@ def blank_artifact(status="missing"):
 
 def new_contract():
     return {
-        "version": CONTRACT_VERSION,
         "stage": "understanding",
         "artifacts": {
             "understanding": blank_artifact(),
@@ -39,8 +32,6 @@ def new_contract():
             "soundPackage": blank_artifact(),
             "animatic": blank_artifact(),
             "productionManifest": blank_artifact(),
-            "technicalReview": blank_artifact(),
-            "directorReview": blank_artifact(),
             "revisionFindings": {"status": "missing", "items": [], "round": 0},
             "delivery": {"status": "missing", "formats": {}, "fingerprint": None},
         },
@@ -52,21 +43,21 @@ def require_current_state(state):
     if not isinstance(state, dict):
         raise ValueError("Workflow state must be an object")
     contract = state.get("contract")
-    if not isinstance(contract, dict) or contract.get("version") != CONTRACT_VERSION:
-        raise ValueError("Unsupported or legacy Studio workflow state; restart from a new project")
+    if not isinstance(contract, dict):
+        raise ValueError("Studio workflow contract is missing")
     validate(contract)
     return state
 
 
 def validate(contract):
-    if not isinstance(contract, dict) or contract.get("version") != CONTRACT_VERSION:
-        raise ValueError("Unsupported Studio workflow contract")
+    if not isinstance(contract, dict):
+        raise ValueError("Invalid Studio workflow contract")
     if contract.get("stage") not in STAGES:
         raise ValueError("Invalid Studio workflow stage")
     artifacts = contract.get("artifacts")
     if not isinstance(artifacts, dict):
         raise ValueError("Workflow artefacts must be an object")
-    required = ("understanding", "storyPackage", "visualPackage", "storyboard", "soundPackage", "animatic", "productionManifest", "technicalReview", "directorReview", "revisionFindings", "delivery")
+    required = ("understanding", "storyPackage", "visualPackage", "storyboard", "soundPackage", "animatic", "productionManifest", "revisionFindings", "delivery")
     if any(key not in artifacts for key in required):
         raise ValueError("Workflow artefacts are incomplete")
     return contract
@@ -160,8 +151,7 @@ def stage_access(state):
     ) and all(isinstance(item, dict) for item in cast)
     artifact_current = bool(state.get("artifact")) and not state.get("artifactStale")
     production_complete = artifact_current and (state.get("job") or {}).get("status") == "succeeded"
-    director_approved = (state.get("artifactApproved") is True
-                         and status("directorReview") == "approved")
+    user_approved = state.get("artifactApproved") is True
 
     cast_approved = state.get("castApproved") is True and cast_confirmed
     gates = {
@@ -172,7 +162,7 @@ def stage_access(state):
         "animatic": (status("visualPackage") == "approved", "visual"),
         "production": (status("animatic") == "approved", "animatic"),
         "review": (production_complete, "production"),
-        "delivery": (director_approved, "review"),
+        "delivery": (user_approved, "review"),
     }
 
     # Keep the active/recovery step reachable, while every later step remains
@@ -187,7 +177,7 @@ def stage_access(state):
         "plan": "plan", "cast": "cast", "cast-designs": "cast",
         "visual": "visual", "storyboard": "animatic",
         "produce": "production", "revise": "production",
-        "continue": "production", "verify": "review",
+        "continue": "production",
     }.get(job.get("kind"))
     if job.get("status") in ("running", "failed", "interrupted", "cancelled"):
         current = recovery or current
